@@ -58,11 +58,25 @@ constexpr Pin EncoderA = Unassigned;
 constexpr Pin EncoderB = Unassigned;
 constexpr Pin MotorPwm = Unassigned;
 constexpr Pin MotorDirection = Unassigned;
+// Optional standby pin of the H-bridge driver. When assigned the driver is
+// held in standby (disabled) until the motor library enables it.
+constexpr Pin MotorStandby = Unassigned;
+// Quadrature encoder inputs of the two wheels of a balancing chassis.
+constexpr Pin EncoderLeftA = Unassigned;
+constexpr Pin EncoderLeftB = Unassigned;
+constexpr Pin EncoderRightA = Unassigned;
+constexpr Pin EncoderRightB = Unassigned;
+// PWM and direction pins of the second wheel of a balancing chassis.
+constexpr Pin MotorLeftPwm = Unassigned;
+constexpr Pin MotorLeftDirection = Unassigned;
+constexpr Pin MotorRightPwm = Unassigned;
+constexpr Pin MotorRightDirection = Unassigned;
 constexpr Pin LineSensorInput = Unassigned;
 constexpr Pin MhSensorInput = Unassigned;
 constexpr Pin MpuInterrupt = Unassigned;
 constexpr Pin Servo180Signal = Unassigned;
 constexpr Pin Servo360Signal = Unassigned;
+// PS2 SPI wiring: CLK=SCK, CMD=MOSI, DATA=MISO, ATT=active-low CS.
 constexpr Pin ControllerClock = Unassigned;
 constexpr Pin ControllerCommand = Unassigned;
 constexpr Pin ControllerData = Unassigned;

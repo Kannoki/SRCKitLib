@@ -1,0 +1,21 @@
+
+[submodule "Adafruit_BusIO"]
+	path = Adafruit_BusIO
+	url = https://github.com/adafruit/Adafruit_BusIO.git
+
+[submodule "Adafruit_GFX_Library"]
+	path = Adafruit_GFX_Library
+	url = https://github.com/adafruit/Adafruit-GFX-Library.git
+
+[submodule "Adafruit_MPU6050"]
+	path = Adafruit_MPU6050
+	url = https://github.com/adafruit/Adafruit_MPU6050.git
+
+[submodule "Adafruit_Sensor"]
+	path = Adafruit_Sensor
+	url = https://github.com/adafruit/Adafruit_Sensor.git
+
+[submodule "Adafruit_SSD1306"]
+	path = Adafruit_SSD1306
+	url = https://github.com/adafruit/Adafruit_SSD1306.git
+
