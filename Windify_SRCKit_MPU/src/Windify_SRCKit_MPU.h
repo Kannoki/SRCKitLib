@@ -1,4 +1,8 @@
 #pragma once
 
-#include <Windify_SRCKit_Pins.h>
-#include <Adafruit_MPU6050.h>
+// Initialize the QMC5883P on the I2C bus already started by the SRC Kit Core.
+bool windifySrcKitCompassBegin();
+
+// Magnetic heading in degrees [0, 360) with the board flat. Returns -1 when
+// no valid sample is available.
+float windifySrcKitCompassHeading();
