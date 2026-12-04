@@ -1,117 +1,306 @@
 #include "Windify_SRCKit_Controller.h"
-#include <SPI.h>
+
+#include <Arduino.h>
+#include <esp_bt_main.h>
+#include <esp_gap_bt_api.h>
+#include <esp_hidh_api.h>
+#include <string.h>
 #include <Windify_SRCKit_Core.h>
+#include <Windify_SRCKit_DS4.h>
+
+#if !defined(CONFIG_BT_HID_HOST_ENABLED)
+#error "The SRC Kit controller requires the Windify ESP32 Classic HID SDK."
+#elif ESP_ARDUINO_VERSION != ESP_ARDUINO_VERSION_VAL(3, 1, 3)
+#error "The SRC Kit controller requires Arduino ESP32 3.1.3 with the Windify Classic HID SDK."
+#endif
 
 namespace {
+
 using namespace WindifySrcKitPins;
-constexpr unsigned long PollInterval = 16;
-constexpr unsigned long RetryInterval = 1000;
-constexpr WindifySrcKitControllerState Neutral = {false, 0, 0, 128, 128, 128, 128};
-SPIClass controllerSpi(FSPI);
-WindifySrcKitControllerState state = Neutral;
-int axes[4] = {};
+
+// The neutral value of a stick.
+constexpr uint8_t StickCentre = 128;
+
+// The number of steps the sticks take to reach their target.
 int accelerationSteps = 1;
-bool started = false;
-bool analogMode = false;
+
+WindifySrcKitControllerState state = {false, 0, 0, StickCentre, StickCentre,
+                                      StickCentre, StickCentre};
+
+// The smoothed stick values, 0..255.
+int axes[4] = {StickCentre, StickCentre, StickCentre, StickCentre};
+
+// True when the button events are dispatched by the poll instead of by the
+// report handler.
 bool automaticMode = false;
 bool dispatching = false;
 uint16_t pendingButtons = 0;
 uint16_t dispatchButtons = 0;
-unsigned long lastPoll = 0;
-unsigned long lastConfig = 0;
 void (*buttonHandler)() = nullptr;
 
-void exchange(const uint8_t* command, size_t length, uint8_t* reply = nullptr) {
-    controllerSpi.beginTransaction(SPISettings(125000, LSBFIRST, SPI_MODE3));
-    digitalWrite(ControllerAttention, LOW);
-    delayMicroseconds(16);
-    for (size_t i = 0; i < length; ++i) {
-        const uint8_t received = controllerSpi.transfer(command[i]);
-        if (reply) reply[i] = received;
-        delayMicroseconds(16);
-    }
-    digitalWrite(ControllerAttention, HIGH);
-    controllerSpi.endTransaction();
-    delayMicroseconds(100);
-}
+bool started = false;
 
-void configureAnalog() {
-    const uint8_t enter[] = {1, 0x43, 0, 1, 0};
-    const uint8_t mode[] = {1, 0x44, 0, 1, 3, 0, 0, 0, 0};
-    const uint8_t exit[] = {1, 0x43, 0, 0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A};
-    exchange(enter, sizeof(enter));
-    exchange(mode, sizeof(mode));
-    exchange(exit, sizeof(exit));
-}
+// The Bluetooth address of the controller that is paired with the board.
+esp_bd_addr_t controllerAddress = {};
+bool controllerKnown = false;
+bool controllerFound = false;
+bool controllerConnecting = false;
+bool controllerConnected = false;
+uint8_t controllerHandle = 0;
 
-int normalize(uint8_t raw) {
-    const int delta = static_cast<int>(raw) - 128;
-    if (abs(delta) <= 8) return 0;
-    return delta * 100 / (delta < 0 ? 128 : 127);
-}
+/**
+ * Smooth the sticks towards the values of the last report.
+ *
+ * The Y axis of a stick grows downwards, while the editor expects a value
+ * that grows upwards, so the Y axis is mirrored here.
+ * @param leftX Raw value of the left stick, X.
+ * @param leftY Raw value of the left stick, Y.
+ * @param rightX Raw value of the right stick, X.
+ * @param rightY Raw value of the right stick, Y.
+ */
+void updateAxes(uint8_t leftX, uint8_t leftY, uint8_t rightX, uint8_t rightY) {
+    state.leftX = leftX;
+    state.leftY = leftY;
+    state.rightX = rightX;
+    state.rightY = rightY;
 
-void pollController() {
-    const unsigned long now = millis();
-    if (now - lastPoll < PollInterval) return;
-    lastPoll = now;
-    if (!analogMode && now - lastConfig >= RetryInterval) {
-        lastConfig = now;
-        configureAnalog();
-    }
-    const uint8_t request[9] = {1, 0x42, 0};
-    uint8_t reply[9];
-    exchange(request, sizeof(request), reply);
-    analogMode = reply[1] == 0x73 || reply[1] == 0x79;
-    if (reply[2] != 0x5A || (!analogMode && reply[1] != 0x41)) {
-        analogMode = false;
-        state = Neutral;
-        pendingButtons = 0;
-        for (auto& axis : axes) axis = 0;
-        return;
-    }
-    const uint16_t buttons = static_cast<uint16_t>(~(reply[3] | (reply[4] << 8)));
-    const uint16_t pressed = state.connected ? static_cast<uint16_t>(buttons & ~state.buttons) : 0;
-    state = {true, buttons, pressed,
-             analogMode ? reply[7] : uint8_t{128}, analogMode ? reply[8] : uint8_t{128},
-             analogMode ? reply[5] : uint8_t{128}, analogMode ? reply[6] : uint8_t{128}};
-    const int targets[] = {normalize(state.leftX), -normalize(state.leftY),
-                           normalize(state.rightX), -normalize(state.rightY)};
+    const int targets[4] = {
+        static_cast<int>(leftX),
+        255 - static_cast<int>(leftY),
+        static_cast<int>(rightX),
+        255 - static_cast<int>(rightY),
+    };
     const int step = (200 + accelerationSteps - 1) / accelerationSteps;
-    for (size_t i = 0; i < 4; ++i) {
-        axes[i] += constrain(targets[i] - axes[i], -step, step);
-    }
-    if (!automaticMode) pendingButtons |= pressed;
-    if (pendingButtons && buttonHandler && !dispatching) {
-        dispatchButtons = pendingButtons;
-        pendingButtons = 0;
-        dispatching = true;
-        buttonHandler();
-        dispatching = false;
+    for (size_t index = 0; index < 4; ++index) {
+        const int delta = targets[index] - axes[index];
+        if (delta > step) {
+            axes[index] += step;
+        } else if (delta < -step) {
+            axes[index] -= step;
+        } else {
+            axes[index] = targets[index];
+        }
     }
 }
+
+/**
+ * Forget everything the controller reported, so a reconnect starts clean.
+ */
+void resetController() {
+    state.connected = false;
+    state.buttons = 0;
+    state.pressed = 0;
+    state.leftX = StickCentre;
+    state.leftY = StickCentre;
+    state.rightX = StickCentre;
+    state.rightY = StickCentre;
+    for (size_t index = 0; index < 4; ++index) {
+        axes[index] = StickCentre;
+    }
+    pendingButtons = 0;
+    dispatchButtons = 0;
 }
+
+/**
+ * Start the inquiry for the controller.
+ */
+void scanForController() {
+    controllerFound = false;
+    if (esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 8, 0) != ESP_OK) {
+        Serial.println("Controller: Bluetooth inquiry could not start");
+    }
+}
+
+/**
+ * True when the name of a device is the name of a DualShock 4.
+ * @param name Name of the device.
+ * @param length Length of the name.
+ * @return True when the device is a DualShock 4.
+ */
+bool isDualShockName(const uint8_t *name, size_t length) {
+    static constexpr char expected[] = "Wireless Controller";
+    const size_t expectedLength = sizeof(expected) - 1;
+    return name && (length == expectedLength || (length == sizeof(expected) && !name[expectedLength]))
+        && memcmp(name, expected, expectedLength) == 0;
+}
+
+/**
+ * Handle a report of the controller.
+ * @param data Received report.
+ * @param size Length of the report.
+ */
+void handleReport(const uint8_t *data, size_t size) {
+    WindifyDs4Report report;
+    if (!windifyDs4ParseReport(data, size, report)) return;
+
+    const uint16_t pressed =
+        state.connected ? static_cast<uint16_t>(report.buttons & ~state.buttons) : 0;
+
+    state.connected = true;
+    state.buttons = report.buttons;
+    state.pressed = pressed;
+
+    updateAxes(report.leftX, report.leftY, report.rightX, report.rightY);
+
+    if (!automaticMode) {
+        pendingButtons = static_cast<uint16_t>(pendingButtons | pressed);
+    }
+}
+
+/**
+ * Run the button handler for the buttons that went down.
+ */
+void dispatchPendingButtons() {
+    if (!pendingButtons || !buttonHandler || dispatching) return;
+    dispatchButtons = pendingButtons;
+    pendingButtons = 0;
+    dispatching = true;
+    buttonHandler();
+    dispatching = false;
+}
+
+/**
+ * Poll the controller.
+ *
+ * The Bluetooth stack calls the report handler on its own task, so the poll
+ * only dispatches the button events to the handler of the sketch.
+ */
+void pollController() {
+    dispatchPendingButtons();
+}
+
+/**
+ * Handle the events of the Bluetooth HID host.
+ * @param event Event of the host.
+ * @param param Parameters of the event.
+ */
+void handleHidEvent(esp_hidh_cb_event_t event, esp_hidh_cb_param_t *param) {
+    switch (event) {
+        case ESP_HIDH_INIT_EVT:
+            if (param->init.status == ESP_HIDH_OK) {
+                Serial.println("Controller: hold SHARE and PS to pair a DualShock 4");
+                scanForController();
+            } else {
+                Serial.println("Controller: Bluetooth HID host initialization failed");
+            }
+            break;
+        case ESP_HIDH_OPEN_EVT:
+            controllerConnecting = false;
+            if (param->open.status != ESP_HIDH_OK) {
+                if (!controllerConnected) scanForController();
+                break;
+            }
+            if (!controllerKnown ||
+                memcmp(param->open.bd_addr, controllerAddress, ESP_BD_ADDR_LEN) != 0) {
+                // A different controller is trying to connect, so it is
+                // refused. The board only talks to the one it paired with.
+                esp_bt_hid_host_disconnect(param->open.bd_addr);
+                break;
+            }
+            controllerHandle = param->open.handle;
+            controllerConnected = true;
+            esp_bt_gap_cancel_discovery();
+            resetController();
+            break;
+        case ESP_HIDH_CLOSE_EVT:
+            if (controllerConnected && param->close.handle == controllerHandle) {
+                controllerConnected = false;
+                resetController();
+                // The controller may come back, so the inquiry starts again.
+                scanForController();
+            }
+            break;
+        case ESP_HIDH_DATA_IND_EVT:
+            if (controllerConnected && param->data_ind.handle == controllerHandle &&
+                param->data_ind.status == ESP_HIDH_OK) {
+                handleReport(param->data_ind.data, param->data_ind.len);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+/**
+ * Handle the events of the Bluetooth stack that are not about the HID host.
+ * @param event Event of the stack.
+ * @param param Parameters of the event.
+ */
+void handleGapEvent(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
+    if (event == ESP_BT_GAP_CFM_REQ_EVT) {
+        // The board has no keyboard, so the confirmation of the pairing is
+        // answered with the "no input" capability.
+        esp_bt_io_cap_t io = ESP_BT_IO_CAP_NONE;
+        esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &io, sizeof(io));
+        esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda,
+                                     controllerKnown &&
+                                         memcmp(param->cfm_req.bda, controllerAddress,
+                                                ESP_BD_ADDR_LEN) == 0);
+    } else if (event == ESP_BT_GAP_DISC_RES_EVT && !controllerFound && !controllerConnecting &&
+               !controllerConnected) {
+        for (int index = 0; index < param->disc_res.num_prop; ++index) {
+            const auto &prop = param->disc_res.prop[index];
+            const auto *name = static_cast<const uint8_t *>(prop.val);
+            size_t nameLength = prop.len;
+            if (prop.type == ESP_BT_GAP_DEV_PROP_EIR) {
+                uint8_t length = 0;
+                auto *eir = static_cast<uint8_t *>(prop.val);
+                name = esp_bt_gap_resolve_eir_data(eir, ESP_BT_EIR_TYPE_CMPL_LOCAL_NAME, &length);
+                nameLength = length;
+            } else if (prop.type != ESP_BT_GAP_DEV_PROP_BDNAME) {
+                continue;
+            }
+            if (!isDualShockName(name, nameLength)) continue;
+            memcpy(controllerAddress, param->disc_res.bda, ESP_BD_ADDR_LEN);
+            controllerKnown = true;
+            controllerFound = true;
+            esp_bt_gap_cancel_discovery();
+            break;
+        }
+    } else if (event == ESP_BT_GAP_DISC_STATE_CHANGED_EVT &&
+               param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED && !controllerConnected &&
+               !controllerConnecting) {
+        if (controllerFound && esp_bt_hid_host_connect(controllerAddress) == ESP_OK) {
+            controllerConnecting = true;
+        } else {
+            scanForController();
+        }
+    }
+}
+
+}  // namespace
 
 bool windifySrcKitControllerBegin() {
     if (started) return true;
-    const int pins[] = {ControllerClock, ControllerCommand, ControllerData, ControllerAttention};
-    for (size_t i = 0; i < 4; ++i) {
-        if (pins[i] == Unassigned) return false;
-        for (size_t j = 0; j < i; ++j) {
-            if (pins[i] == pins[j]) return false;
-        }
+
+    if (!btStartMode(BT_MODE_CLASSIC_BT)) {
+        Serial.println("Controller: failed to start Bluetooth Classic");
+        return false;
     }
-    pinMode(ControllerAttention, OUTPUT);
-    digitalWrite(ControllerAttention, HIGH);
-    controllerSpi.begin(ControllerClock, ControllerData, ControllerCommand, ControllerAttention);
-    lastConfig = millis() - RetryInterval;
-    lastPoll = millis() - PollInterval;
-    windifySrcKitSetInputPoll(pollController);
+
+    esp_bt_io_cap_t io = ESP_BT_IO_CAP_NONE;
+    if (esp_bluedroid_init() != ESP_OK || esp_bluedroid_enable() != ESP_OK ||
+        esp_bt_gap_register_callback(handleGapEvent) != ESP_OK ||
+        esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &io, sizeof(io)) != ESP_OK ||
+        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE) != ESP_OK ||
+        esp_bt_hid_host_register_callback(handleHidEvent) != ESP_OK ||
+        esp_bt_hid_host_init() != ESP_OK) {
+        Serial.println("Controller: failed to configure Bluetooth Classic HID");
+        return false;
+    }
+
     started = true;
+    // The button events are dispatched from the poll of the board, so the
+    // handler of the sketch runs on the main loop and not on the Bluetooth
+    // task.
+    windifySrcKitAddInputPoll(pollController);
     return true;
 }
 
 void windifySrcKitControllerSetAccelerationSteps(int steps) {
-    accelerationSteps = constrain(steps, 1, 200);
+    if (steps < 1) steps = 1;
+    if (steps > 200) steps = 200;
+    accelerationSteps = steps;
 }
 
 void windifySrcKitControllerSetAutomatic(bool automatic) {
@@ -123,13 +312,22 @@ void windifySrcKitControllerSetHandler(void (*handler)()) {
     buttonHandler = handler;
 }
 
-const WindifySrcKitControllerState& windifySrcKitControllerState() { return state; }
-bool windifySrcKitControllerHeld(uint16_t button) { return (state.buttons & button) != 0; }
+const WindifySrcKitControllerState &windifySrcKitControllerState() {
+    return state;
+}
+
+bool windifySrcKitControllerHeld(uint16_t button) {
+    return (state.buttons & button) != 0;
+}
+
 bool windifySrcKitControllerPressed(uint16_t button) {
     return ((dispatching ? dispatchButtons : state.pressed) & button) != 0;
 }
 
 int windifySrcKitControllerAxis(bool right, bool vertical, int sign) {
-    const int axis = axes[(right ? 2 : 0) + (vertical ? 1 : 0)];
-    return max(0, axis * sign);
+    const size_t index = (right ? 2u : 0u) + (vertical ? 1u : 0u);
+    const int raw = axes[index];
+    const int percent = windifyDs4StickPercent(raw, WINDIFY_DS4_STICK_DEAD_BAND);
+    const int signedValue = percent * (sign < 0 ? -1 : 1);
+    return signedValue > 0 ? signedValue : 0;
 }

@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <math.h>
 #include <Windify_SRCKit_Core.h>
+#include <Windify_SRCKit_Expander.h>
 
 namespace {
 
@@ -27,6 +28,12 @@ constexpr float DistanceExponent = 1.4f;
 
 constexpr unsigned long DefaultSampleIntervalMillis = 2;
 
+// The mux has eight channels, five of them carry an eye.
+constexpr int MaxChannelCount = 8;
+
+// The ADC of the ESP32 classic is 12 bit wide.
+constexpr int MaxAdcCounts = 4095;
+
 struct LineSensorState {
     bool ready = false;
     WindifySrcKitLineSensorConfig config;
@@ -36,7 +43,7 @@ struct LineSensorState {
     // Latest raw reading of every eye, in ADC counts.
     int eyeRaw[WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT] = {};
 
-    // Detection threshold of the analog mode, in ADC counts.
+    // Detection threshold, in ADC counts.
     int threshold = PeakDistanceCounts;
 
     // Last error that was computed while at least one eye saw the line.
@@ -45,6 +52,14 @@ struct LineSensorState {
     float lastNormalizedError = 0.0f;
 
     unsigned long lastSampleMs = 0;
+
+    // Number of completed scan cycles.
+    unsigned long scanCount = 0;
+    // Duration of the last scan cycle, in microseconds.
+    unsigned long lastScanMicros = 0;
+    // True when the last scan cycle failed because the mux could not be
+    // addressed.
+    bool muxFailed = false;
 };
 
 LineSensorState sensor;
@@ -64,8 +79,7 @@ float clampFloat(float value, float low, float high) {
 }
 
 /**
- * Compute the detection threshold of the analog mode from the calibration
- * distance.
+ * Compute the detection threshold from the calibration distance.
  *
  * The collector current of the TCRT5000 falls off with the distance to the
  * reflecting surface, so a sensor that hangs too high sees less reflected
@@ -79,58 +93,64 @@ int thresholdForDistance(float distanceMm) {
     if (distanceMm <= 0.0f) return PeakDistanceCounts;
     const float ratio = PeakDistanceMm / distanceMm;
     const float scaled = PeakDistanceCounts * powf(ratio, DistanceExponent);
-    const float clamped = clampFloat(scaled, 0.0f, 4095.0f);
+    const float clamped = clampFloat(scaled, 0.0f, static_cast<float>(MaxAdcCounts));
     return static_cast<int>(lroundf(clamped));
-}
-
-/**
- * Read the raw value of a single eye.
- * @param index Index of the eye, 0 to 4.
- * @return The reading in ADC counts, 0 in digital mode.
- */
-int readRawEye(int index) {
-    if (index < 0 || index >= WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT) return 0;
-    const int pin = sensor.config.eyePins[index];
-    if (pin == Unassigned) return 0;
-    if (sensor.config.mode == WindifySrcKitLineSensorModeAnalog) {
-        return analogRead(pin);
-    }
-    return digitalRead(pin) == HIGH ? 1 : 0;
 }
 
 /**
  * Decide whether a raw reading means the eye sees the line.
  *
- * In analog mode the black line reflects much less light than the white
- * ground, so the line is detected by a reading below the threshold. In
- * digital mode the board has already compared the phototransistor against
- * its own reference, so any level of the configured polarity means the line.
+ * The black line reflects much less light than the white ground, so the line
+ * is detected by a reading below the threshold.
  * @param raw Raw reading of the eye.
  * @return True when the eye sees the line.
  */
 bool rawMeansLine(int raw) {
-    bool line;
-    if (sensor.config.mode == WindifySrcKitLineSensorModeAnalog) {
-        line = raw < sensor.threshold;
-    } else {
-        line = raw != 0;
-    }
+    const bool line = raw < sensor.threshold;
     return sensor.config.inverted ? !line : line;
 }
 
 /**
- * Sample every eye.
+ * Run one scan cycle over every eye.
+ *
+ * Every eye is read through the common output of the mux, so a cycle walks
+ * the channels of the mux: select the channel, wait for the mux to settle,
+ * read the ADC and move on. A channel that cannot be selected leaves the
+ * cycle broken, so the previous readings are kept and the failure is
+ * reported through the ready flag.
  */
-void sampleEyes() {
-    const unsigned long now = millis();
-    if (now - sensor.lastSampleMs < sensor.config.sampleIntervalMillis) return;
-    sensor.lastSampleMs = now;
+void scanEyes() {
+    const unsigned long startedAt = micros();
+    const int channels = sensor.config.channelCount;
 
-    for (int index = 0; index < WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT; ++index) {
-        const int raw = readRawEye(index);
+    for (int index = 0; index < channels; ++index) {
+        if (!windifySrcKitExpanderSelectMuxChannel(static_cast<uint8_t>(index))) {
+            // The mux could not be addressed, so the readings of this cycle
+            // would be a mix of channels. The last known state is kept.
+            sensor.muxFailed = true;
+            sensor.lastScanMicros = micros() - startedAt;
+            return;
+        }
+        delayMicroseconds(sensor.config.settleMicros);
+        const int raw = analogRead(sensor.config.adcPin);
         sensor.eyeRaw[index] = raw;
         sensor.eyeState[index] = rawMeansLine(raw);
     }
+
+    sensor.muxFailed = false;
+    sensor.scanCount++;
+    sensor.lastScanMicros = micros() - startedAt;
+}
+
+/**
+ * Sample every eye when the sampling period has passed.
+ */
+void sampleEyes() {
+    if (!sensor.ready) return;
+    const unsigned long now = millis();
+    if (now - sensor.lastSampleMs < sensor.config.sampleIntervalMillis) return;
+    sensor.lastSampleMs = now;
+    scanEyes();
 }
 
 /**
@@ -143,25 +163,21 @@ void registerPollOnce() {
 }
 
 /**
- * Check that the wiring of the eyes is usable.
+ * Check that the wiring of the sensor is usable.
  * @param config Configuration to check.
  * @return True when the configuration can be used.
  */
-bool pinsUsable(const WindifySrcKitLineSensorConfig &config) {
-    for (int index = 0; index < WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT; ++index) {
-        const int pin = config.eyePins[index];
-        if (pin == Unassigned) return false;
-        for (int other = 0; other < index; ++other) {
-            if (config.eyePins[other] == pin) return false;
-        }
-    }
+bool wiringUsable(const WindifySrcKitLineSensorConfig &config) {
+    if (config.adcPin == Unassigned) return false;
+    if (config.channelCount <= 0 || config.channelCount > MaxChannelCount) return false;
+    if (config.channelCount > WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT) return false;
     return true;
 }
 
 }  // namespace
 
 bool windifySrcKitLineSensorBegin(const WindifySrcKitLineSensorConfig &config) {
-    if (!pinsUsable(config)) return false;
+    if (!wiringUsable(config)) return false;
     if (config.calibrationDistanceMm < MinDistanceMm ||
         config.calibrationDistanceMm > MaxDistanceMm) {
         return false;
@@ -172,8 +188,10 @@ bool windifySrcKitLineSensorBegin(const WindifySrcKitLineSensorConfig &config) {
         sensor.config.sampleIntervalMillis = DefaultSampleIntervalMillis;
     }
 
+    analogReadResolution(12);
+    analogSetPinAttenuation(config.adcPin, ADC_11db);
+
     for (int index = 0; index < WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT; ++index) {
-        pinMode(sensor.config.eyePins[index], INPUT_PULLUP);
         sensor.eyeState[index] = false;
         sensor.eyeRaw[index] = 0;
     }
@@ -182,9 +200,19 @@ bool windifySrcKitLineSensorBegin(const WindifySrcKitLineSensorConfig &config) {
     sensor.lastError = 0.0f;
     sensor.lastNormalizedError = 0.0f;
     sensor.lastSampleMs = 0;
+    sensor.scanCount = 0;
+    sensor.lastScanMicros = 0;
+    sensor.muxFailed = false;
     sensor.ready = true;
 
-    sampleEyes();
+    // The expander drives the select lines of the mux, so it has to be up
+    // before the first scan.
+    if (!windifySrcKitExpanderBegin()) {
+        sensor.ready = false;
+        return false;
+    }
+
+    scanEyes();
     registerPollOnce();
     return true;
 }
@@ -192,6 +220,13 @@ bool windifySrcKitLineSensorBegin(const WindifySrcKitLineSensorConfig &config) {
 bool windifySrcKitLineSensorBegin(float calibrationDistanceMm) {
     WindifySrcKitLineSensorConfig config;
     config.calibrationDistanceMm = calibrationDistanceMm;
+    return windifySrcKitLineSensorBegin(config);
+}
+
+bool windifySrcKitLineSensorBegin(float calibrationDistanceMm, uint32_t settleMicros) {
+    WindifySrcKitLineSensorConfig config;
+    config.calibrationDistanceMm = calibrationDistanceMm;
+    config.settleMicros = settleMicros;
     return windifySrcKitLineSensorBegin(config);
 }
 
@@ -211,7 +246,7 @@ int windifySrcKitLineSensorThreshold() {
 }
 
 void windifySrcKitLineSensorSetThreshold(int counts) {
-    sensor.threshold = counts < 0 ? 0 : (counts > 4095 ? 4095 : counts);
+    sensor.threshold = counts < 0 ? 0 : (counts > MaxAdcCounts ? MaxAdcCounts : counts);
 }
 
 bool windifySrcKitLineSensorReadEye(int index) {
@@ -296,5 +331,13 @@ bool windifySrcKitLineSensorLineLost() {
 }
 
 bool windifySrcKitLineSensorReady() {
-    return sensor.ready;
+    return sensor.ready && !sensor.muxFailed;
+}
+
+unsigned long windifySrcKitLineSensorScanCount() {
+    return sensor.scanCount;
+}
+
+unsigned long windifySrcKitLineSensorLastScanMicros() {
+    return sensor.lastScanMicros;
 }

@@ -1,6 +1,7 @@
 #include "Windify_SRCKit_Encoder.h"
 
 #include <Arduino.h>
+#include <Windify_SRCKit_Expander.h>
 
 namespace {
 
@@ -25,6 +26,12 @@ struct MotorState {
     // LEDC channel used for the PWM output.
     uint8_t pwmChannel = 0;
     bool pwmAttached = false;
+
+    // True when the direction of the motor is driven through the I2C
+    // expander instead of a GPIO.
+    bool directionOnExpander = false;
+    // Index of the motor on the expander that carries the direction inputs.
+    int expanderMotorIndex = -1;
 
     // Encoder decoding state.
     bool encoderReady = false;
@@ -160,9 +167,19 @@ void registerPollOnce() {
 
 bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) {
     if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return false;
-    if (config.pwmPin == Unassigned || config.directionPin == Unassigned) return false;
+    if (config.pwmPin == Unassigned) return false;
 
     MotorState &motor = motors[index];
+
+    // The direction inputs of the SRC Kit sit on the I2C expander, so a motor
+    // either names a direction GPIO or an index on the expander.
+    const bool directionOnExpander = config.directionPin == Unassigned;
+    int expanderMotorIndex = config.expanderMotorIndex;
+    if (directionOnExpander) {
+        if (expanderMotorIndex < 0) expanderMotorIndex = index;
+        // The expander of the SRC Kit carries two drivers.
+        if (expanderMotorIndex < 0 || expanderMotorIndex >= 2) return false;
+    }
 
     // Reject configurations that would fight another motor for the same pin.
     for (int other = 0; other < WINDIFY_SRCKIT_MOTOR_COUNT; ++other) {
@@ -181,9 +198,18 @@ bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) 
     motor.config = config;
     motor.pwmChannel = static_cast<uint8_t>(index);
     motor.pwmAttached = attachPwm(motor.pwmChannel, config.pwmPin);
+    motor.directionOnExpander = directionOnExpander;
+    motor.expanderMotorIndex = expanderMotorIndex;
 
-    pinMode(config.directionPin, OUTPUT);
-    digitalWrite(config.directionPin, LOW);
+    if (directionOnExpander) {
+        // The expander has to answer before the motor can run, and it comes up
+        // in its safe state, so the drivers stay off until the first command.
+        if (!windifySrcKitExpanderBegin()) return false;
+        windifySrcKitExpanderSetMotorDirection(expanderMotorIndex, true);
+    } else {
+        pinMode(config.directionPin, OUTPUT);
+        digitalWrite(config.directionPin, LOW);
+    }
     if (config.standbyPin != Unassigned) {
         pinMode(config.standbyPin, OUTPUT);
         setStandby(motor, false);
@@ -215,7 +241,13 @@ void windifySrcKitMotorSetSpeed(int index, float percent) {
     if (percent < -100.0f) percent = -100.0f;
 
     const bool forward = percent >= 0.0f;
-    digitalWrite(motor.config.directionPin, forward ? HIGH : LOW);
+    if (motor.directionOnExpander) {
+        // A bus failure leaves the last known direction in place, so the
+        // motor coasts rather than changing direction halfway.
+        if (!windifySrcKitExpanderSetMotorDirection(motor.expanderMotorIndex, forward)) return;
+    } else {
+        digitalWrite(motor.config.directionPin, forward ? HIGH : LOW);
+    }
 
     const uint32_t magnitude = static_cast<uint32_t>((percent < 0.0f ? -percent : percent) *
                                                      PwmMaxDuty / 100.0f);
@@ -242,7 +274,11 @@ void windifySrcKitMotorBrake(int index) {
     MotorState &motor = motors[index];
     if (!motor.ready) return;
     // Short brake: both direction inputs asserted.
-    digitalWrite(motor.config.directionPin, HIGH);
+    if (motor.directionOnExpander) {
+        windifySrcKitExpanderSetMotorBrake(motor.expanderMotorIndex);
+    } else {
+        digitalWrite(motor.config.directionPin, HIGH);
+    }
     writePwm(motor, PwmMaxDuty);
 }
 

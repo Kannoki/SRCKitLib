@@ -20,9 +20,14 @@ constexpr int WINDIFY_SRCKIT_BALANCE_MOTOR_COUNT = 2;
 // not part of the source tree. Use WindifySrcKitPins::Unassigned (-1) for any
 // signal that is not wired.
 struct WindifySrcKitMotorConfig {
-    // ESP32-S3 LEDC PWM output driving the H-bridge enable input.
+    // ESP32 classic LEDC PWM output driving the H-bridge enable input.
     int pwmPin = WindifySrcKitPins::Unassigned;
     // Direction input of the H-bridge.
+    //
+    // The SRC Kit has no GPIO left for the direction inputs, so they sit on
+    // the MCP23017 expander. Leave this at Unassigned to let the library
+    // drive the direction through the expander, which is what the board of
+    // the SRC Kit does.
     int directionPin = WindifySrcKitPins::Unassigned;
     // Optional standby input of the H-bridge, -1 when not wired.
     int standbyPin = WindifySrcKitPins::Unassigned;
@@ -47,6 +52,14 @@ struct WindifySrcKitMotorConfig {
     // Reverse the sign of the encoder count so a positive speed always means
     // the same rotation direction as a positive duty cycle.
     bool invertEncoder = false;
+
+    // Index of the motor on the I2C expander, -1 to 2, that carries the
+    // direction inputs of this motor.
+    //
+    // The SRC Kit has no GPIO left for the direction inputs, so they sit on
+    // the MCP23017 expander. The default of -1 picks the motor index, so
+    // motor 0 uses the left driver and motor 1 the right one.
+    int expanderMotorIndex = -1;
 };
 
 // ---------------------------------------------------------------------------
