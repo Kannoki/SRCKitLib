@@ -2,190 +2,93 @@
 
 #include <initializer_list>
 
-// Pin table of the SRC Kit.
-//
-// The SRC Kit ships with an ESP32-WROOM-32E-N8R2 module: an ESP32 classic
-// chip with 8 MB flash and 2 MB of PSRAM inside the module, and a CH341
-// USB-UART bridge for flashing and for the serial console.
-//
-// Three groups of GPIOs are not usable on this module and are therefore not
-// part of the table below:
-//
-//   * GPIO6 to GPIO11 hold the internal flash. The module does not break them
-//     out at all.
-//   * GPIO16 is the in-package PSRAM. Pad 27 of the module is unusable.
-//   * GPIO0, GPIO2, GPIO5, GPIO12 and GPIO15 are strapping pins. The table
-//     avoids them so the board always boots.
-//
-// The static assertions at the bottom of this file enforce those rules, so a
-// mistake in this table is a compile error rather than a board that does not
-// boot.
+// RC_Car / Controller.kicad_sch, fitted U7 ESP32-WROOM-32E-R2.
+// U1 (ESP32-S3) is DNP. U8 (CH340K) provides USB serial to U7.
+// GPIO6–11 and GPIO16 are reserved for flash/PSRAM on the R2 module.
 
 namespace WindifySrcKitPins {
 
-// GPIOs that exist on the ESP32 classic and are safe to use on this board.
-// The list is deliberately limited to the GPIOs that the module breaks out
-// and that are neither flash nor PSRAM.
 enum Pin : int {
     Unassigned = -1,
-    Gpio0 = 0,   // Strapping pin. Boot strap only, not used by the board.
-    Gpio1 = 1,   // UART0 TXD. The CH341 lands here.
-    Gpio2 = 2,   // Strapping pin. Not used by the board.
-    Gpio3 = 3,   // UART0 RXD. The CH341 lands here.
+    Gpio0 = 0,
+    Gpio1 = 1,
+    Gpio2 = 2,
+    Gpio3 = 3,
     Gpio4 = 4,
-    Gpio5 = 5,   // Strapping pin. Not used by the board.
-    Gpio7 = 7,
-    Gpio8 = 8,
-    Gpio9 = 9,
-    Gpio10 = 10,
-    Gpio11 = 11,
-    Gpio12 = 12,  // Strapping pin. Not used by the board.
+    Gpio5 = 5,
+    Gpio12 = 12,
     Gpio13 = 13,
     Gpio14 = 14,
-    Gpio15 = 15,  // Strapping pin. Not used by the board.
+    Gpio15 = 15,
     Gpio17 = 17,
     Gpio18 = 18,
     Gpio19 = 19,
-    Gpio20 = 20,
     Gpio21 = 21,
     Gpio22 = 22,
     Gpio23 = 23,
-    Gpio25 = 25,  // DAC pad. Not used by the board.
-    Gpio26 = 26,  // DAC pad. Not used by the board.
+    Gpio25 = 25,
+    Gpio26 = 26,
     Gpio27 = 27,
-    Gpio32 = 32,  // ADC1 channel 0.
-    Gpio33 = 33,  // ADC1 channel 1.
-    Gpio34 = 34,  // ADC1 channel 2. Input only.
-    Gpio35 = 35,  // ADC1 channel 3. Input only.
-    Gpio36 = 36,  // ADC1 channel 4. Input only.
-    Gpio37 = 37,  // ADC1 channel 5. Input only.
-    Gpio38 = 38,  // ADC1 channel 6. Input only.
-    Gpio39 = 39,  // ADC1 channel 7. Input only.
+    Gpio32 = 32,  // ADC1 channel 4.
+    Gpio33 = 33,  // ADC1 channel 5.
+    Gpio34 = 34,  // ADC1 channel 6. Input only.
+    Gpio35 = 35,  // ADC1 channel 7. Input only.
+    Gpio36 = 36,  // ADC1 channel 0 (SENSOR_VP). Input only.
+    Gpio39 = 39,  // ADC1 channel 3 (SENSOR_VN). Input only.
 };
 
-// ---------------------------------------------------------------------------
-// I2C
-// ---------------------------------------------------------------------------
+// U7 EN is a dedicated enable pad controlled by the reset circuit.
+constexpr Pin BootFlash = Gpio0;  // FLASH, SW2 and auto-download circuit.
+constexpr Pin Uart0Tx = Gpio1;    // TX via R16 to U8 RXD.
+constexpr Pin Uart0Rx = Gpio3;    // RX via R15 from U8 TXD.
 
-// The I2C bus carries the QMC5883P compass and the MCP23017 GPIO expander.
-constexpr Pin I2cSda = Gpio17;
-constexpr Pin I2cScl = Gpio18;
+// U4 MPU-6050 and U5 MMC5883MA share the I2C bus.
+constexpr Pin I2cSda = Gpio25;
+constexpr Pin I2cScl = Gpio33;
 
-// ---------------------------------------------------------------------------
-// Servos
-// ---------------------------------------------------------------------------
+constexpr Pin Servo1Signal = Gpio27;  // J7
+constexpr Pin Servo2Signal = Gpio26;  // J6
+constexpr Pin Servo3Signal = Gpio14;  // J8
+constexpr Pin Servo4Signal = Gpio13;  // J9
 
-// 50 Hz servo outputs, one per port.
-constexpr Pin Servo1Signal = Gpio13;  // MG90S #1
-constexpr Pin Servo2Signal = Gpio14;  // MG90S #2
-constexpr Pin Servo3Signal = Gpio19;  // MG90S #3
-constexpr Pin Servo4Signal = Gpio21;  // TD-8120MG
+// Each DRV8871 has two direct inputs. Motor 1 is left and motor 2 is right
+// in the firmware's port convention.
+constexpr Pin MotorLeftIn1 = Gpio4;    // M1_IN1, U2.3
+constexpr Pin MotorLeftIn2 = Gpio17;   // M1_IN2, U2.2
+constexpr Pin MotorRightIn1 = Gpio19;  // M2_IN1, U3.3
+constexpr Pin MotorRightIn2 = Gpio21;  // M2_IN2, U3.2
 
-// ---------------------------------------------------------------------------
-// Motors
-// ---------------------------------------------------------------------------
+constexpr Pin EncoderLeftA = Gpio18;   // M1_A, J1.3
+constexpr Pin EncoderLeftB = Gpio5;    // M1_B, J1.4 (strapping pin)
+constexpr Pin EncoderRightA = Gpio23;  // M2_A, J2.3
+constexpr Pin EncoderRightB = Gpio22;  // M2_B, J2.4
 
-// The PWM inputs of the H-bridge drivers stay on the ESP32, the direction
-// inputs go through the I2C expander.
-constexpr Pin MotorLeftPwm = Gpio22;
-constexpr Pin MotorRightPwm = Gpio23;
+constexpr Pin RgbLedData = Gpio2;   // WS2812B DIN through R14 (330 ohms).
+constexpr Pin HcSr04Trig = Gpio15;  // J5.3 (strapping pin)
+constexpr Pin HcSr04Echo = Gpio12;  // J5.2 through R12/R13, 1 kΩ / 2 kΩ (strapping pin).
 
-// ---------------------------------------------------------------------------
-// Encoders
-// ---------------------------------------------------------------------------
+// J3.3–J3.7 route IR_OUT1–IR_OUT5 directly to ADC1, in connector order.
+constexpr Pin LineSensorEye1 = Gpio36;
+constexpr Pin LineSensorEye2 = Gpio39;
+constexpr Pin LineSensorEye3 = Gpio34;
+constexpr Pin LineSensorEye4 = Gpio35;
+constexpr Pin LineSensorEye5 = Gpio32;
 
-// Quadrature encoders. Motor 1 is left and motor 2 is right. All four inputs
-// sit on input-only GPIOs, so the encoder board has to drive them push-pull
-// or carry external pull-ups.
-constexpr Pin EncoderLeftA = Gpio34;
-constexpr Pin EncoderLeftB = Gpio35;
-constexpr Pin EncoderRightA = Gpio36;
-constexpr Pin EncoderRightB = Gpio39;
+// The DualShock 4 uses Bluetooth Classic HID. There is no wired PS2 port.
+constexpr Pin ControllerAttention = Unassigned;
+constexpr Pin ControllerCommand = Unassigned;
+constexpr Pin ControllerClock = Unassigned;
+constexpr Pin ControllerData = Unassigned;
 
-// ---------------------------------------------------------------------------
-// RGB
-// ---------------------------------------------------------------------------
-
-constexpr Pin RgbLedData = Gpio33;  // WS2812B
-
-// ---------------------------------------------------------------------------
-// HC-SR04
-// ---------------------------------------------------------------------------
-
-constexpr Pin HcSr04Trig = Gpio27;
-constexpr Pin HcSr04Echo = Gpio4;  // Level shift the sensor's 5 V ECHO to 3.3 V.
-
-// ---------------------------------------------------------------------------
-// Line sensor
-// ---------------------------------------------------------------------------
-
-// The five TCRT5000 eyes go through a CD74HC4051 8:1 analog mux. Only the
-// common output of the mux reaches the ESP32, on an ADC1 pin.
-constexpr Pin LineSensorMuxCommon = Gpio32;  // ADC1 channel 0.
-
-// The three select lines of the mux are driven by the I2C expander, see the
-// expander section below.
-
-// ---------------------------------------------------------------------------
-// I2C expander (MCP23017)
-// ---------------------------------------------------------------------------
-
-// 7-bit address of the MCP23017 that drives the mux select lines and the
-// direction inputs of the H-bridge drivers.
-constexpr int ExpanderI2cAddress = 0x20;
-
-// Output bit numbers of the MCP23017, 0 to 15.
-//
-// The outputs are all LOW after a reset of the expander, which is the safe
-// state: the mux sits on channel 0 and both H-bridge drivers are disabled.
-constexpr int ExpanderMuxSelect0 = 0;
-constexpr int ExpanderMuxSelect1 = 1;
-constexpr int ExpanderMuxSelect2 = 2;
-constexpr int ExpanderMotorLeftIn1 = 3;
-constexpr int ExpanderMotorLeftIn2 = 4;
-constexpr int ExpanderMotorRightIn1 = 5;
-constexpr int ExpanderMotorRightIn2 = 6;
-constexpr int ExpanderDriverEnable = 7;
-
-// ---------------------------------------------------------------------------
-// Controller
-// ---------------------------------------------------------------------------
-
-// The DualShock 4 is the controller of this board and it is paired over
-// Bluetooth Classic, so it needs no GPIO at all.
-//
-// The PS2 controller library (Windify_SRCKit_Controller) used to talk over
-// SPI, which would need four GPIOs of its own. The classic ESP32 has none
-// left: every free GPIO of the module is already used by the table above.
-// The library now talks to the DualShock 4 over Bluetooth Classic HID
-// instead, so the pins are left unassigned and nothing drives a pin that
-// belongs to another peripheral.
-constexpr Pin ControllerAttention = Unassigned;  // ATT / CS
-constexpr Pin ControllerCommand = Unassigned;    // CMD / MOSI
-constexpr Pin ControllerClock = Unassigned;      // CLK / SCK
-constexpr Pin ControllerData = Unassigned;        // DAT / MISO
-
-// ---------------------------------------------------------------------------
-// Optional peripherals
-// ---------------------------------------------------------------------------
-
-// Optional standby pin of the H-bridge driver. On this board the standby of
-// the driver is the enable output of the expander, so there is no direct
-// GPIO for it.
-constexpr Pin MotorStandby = Unassigned;
+constexpr Pin MotorStandby = Unassigned;  // No separate enable on the DRV8871.
 constexpr Pin MhSensorInput = Unassigned;
-constexpr Pin MpuInterrupt = Unassigned;
+constexpr Pin MpuInterrupt = Unassigned;  // U4.12 INT is unconnected.
 
-// ---------------------------------------------------------------------------
-// Compatibility aliases
-// ---------------------------------------------------------------------------
-
-// The names below keep the projects that were saved with the ESP32-S3
-// revision of the SRC Kit resolving. They must not be removed.
-//
-// The direction inputs of the H-bridge drivers moved to the I2C expander, so
-// the direction aliases no longer name a GPIO. They stay defined because
-// saved projects reference them, but they resolve to Unassigned.
+// Compatibility symbols for drivers and saved projects. RC_Car has no
+// dedicated motor PWM/DIR signals or a shared line-sensor mux output.
+constexpr Pin MotorLeftPwm = Unassigned;
+constexpr Pin MotorRightPwm = Unassigned;
+constexpr Pin LineSensorMuxCommon = Unassigned;
 constexpr Pin EncoderA = EncoderLeftA;
 constexpr Pin EncoderB = EncoderLeftB;
 constexpr Pin MotorPwm = MotorLeftPwm;
@@ -195,36 +98,39 @@ constexpr Pin MotorDirection = Unassigned;
 constexpr Pin Servo180Signal = Servo1Signal;
 constexpr Pin Servo360Signal = Unassigned;
 
-// ---------------------------------------------------------------------------
-// Compile-time guards
-// ---------------------------------------------------------------------------
+// Legacy MCP23017 driver defaults. RC_Car has no MCP23017 or CD74HC4051.
+constexpr int ExpanderI2cAddress = 0x20;
+constexpr int ExpanderMuxSelect0 = 0;
+constexpr int ExpanderMuxSelect1 = 1;
+constexpr int ExpanderMuxSelect2 = 2;
+constexpr int ExpanderMotorLeftIn1 = 3;
+constexpr int ExpanderMotorLeftIn2 = 4;
+constexpr int ExpanderMotorRightIn1 = 5;
+constexpr int ExpanderMotorRightIn2 = 6;
+constexpr int ExpanderDriverEnable = 7;
 
 namespace detail {
 
-// A pin is inside the range of the GPIOs of the ESP32 classic.
 constexpr bool isClassicGpio(int pin) {
-    return pin >= 0 && pin <= 39 && !(pin >= 6 && pin <= 11) && pin != 16;
+    return (pin >= 0 && pin <= 5) || (pin >= 12 && pin <= 15) ||
+           (pin >= 17 && pin <= 19) || (pin >= 21 && pin <= 23) ||
+           (pin >= 25 && pin <= 27) || (pin >= 32 && pin <= 36) || pin == 39;
 }
 
-// A pin can drive an output, which rules out the input-only GPIOs.
 constexpr bool canDriveOutput(int pin) {
-    return isClassicGpio(pin) && pin != 34 && pin != 35 && pin != 36 && pin != 39;
+    return isClassicGpio(pin) && pin < 34;
 }
 
-// A pin is safe to use at boot, which rules out the strapping pins and the
-// UART0 pins the CH341 is attached to.
+// Unrestricted outputs exclude the strapping pins and the USB UART.
 constexpr bool isSafeAtBoot(int pin) {
-    return isClassicGpio(pin) && pin != 0 && pin != 2 && pin != 5 && pin != 12 &&
-           pin != 15 && pin != 1 && pin != 3;
+    return canDriveOutput(pin) && pin != 0 && pin != 2 && pin != 5 &&
+           pin != 12 && pin != 15 && pin != 1 && pin != 3;
 }
 
-// A pin sits on ADC1, which is the bank that keeps working while the Wi-Fi
-// radio is active. The mux common of the line sensor has to be on ADC1.
 constexpr bool isAdc1(int pin) {
-    return pin >= 32 && pin <= 39;
+    return isClassicGpio(pin) && pin >= 32;
 }
 
-// Two pins collide.
 constexpr bool pinsCollide(int a, int b) {
     return a != Unassigned && b != Unassigned && a == b;
 }
@@ -240,86 +146,30 @@ constexpr bool pinsAreUnique(std::initializer_list<Pin> pins) {
 
 }  // namespace detail
 
-static_assert(detail::isClassicGpio(I2cSda) && detail::isClassicGpio(I2cScl),
-              "The I2C pins must be GPIOs of the ESP32 classic");
-static_assert(I2cSda != I2cScl, "The two I2C pins must be different");
 static_assert(detail::isSafeAtBoot(I2cSda) && detail::isSafeAtBoot(I2cScl),
-              "The I2C pins must not be strapping pins or UART0");
+              "The I2C pins must be outputs and avoid strapping and UART0");
+static_assert(detail::isSafeAtBoot(Servo1Signal) && detail::isSafeAtBoot(Servo2Signal) &&
+              detail::isSafeAtBoot(Servo3Signal) && detail::isSafeAtBoot(Servo4Signal),
+              "The servos need outputs that avoid strapping and UART0");
+static_assert(detail::isSafeAtBoot(MotorLeftIn1) && detail::isSafeAtBoot(MotorLeftIn2) &&
+              detail::isSafeAtBoot(MotorRightIn1) && detail::isSafeAtBoot(MotorRightIn2),
+              "The DRV8871 inputs need outputs that avoid strapping and UART0");
+static_assert(detail::isClassicGpio(EncoderLeftA) && detail::isClassicGpio(EncoderLeftB) &&
+              detail::isClassicGpio(EncoderRightA) && detail::isClassicGpio(EncoderRightB),
+              "The encoder pins must be GPIOs of the ESP32 module");
+static_assert(detail::canDriveOutput(RgbLedData) && detail::canDriveOutput(HcSr04Trig) &&
+              detail::isClassicGpio(HcSr04Echo), "Invalid RGB or ultrasonic GPIO");
+static_assert(detail::isAdc1(LineSensorEye1) && detail::isAdc1(LineSensorEye2) &&
+              detail::isAdc1(LineSensorEye3) && detail::isAdc1(LineSensorEye4) &&
+              detail::isAdc1(LineSensorEye5), "Every line sensor input must use ADC1");
 
-static_assert(detail::canDriveOutput(Servo1Signal), "Servo 1 needs an output capable GPIO");
-static_assert(detail::canDriveOutput(Servo2Signal), "Servo 2 needs an output capable GPIO");
-static_assert(detail::canDriveOutput(Servo3Signal), "Servo 3 needs an output capable GPIO");
-static_assert(detail::canDriveOutput(Servo4Signal), "Servo 4 needs an output capable GPIO");
-static_assert(!detail::pinsCollide(Servo1Signal, Servo2Signal), "Servo 1 and 2 share a pin");
-static_assert(!detail::pinsCollide(Servo1Signal, Servo3Signal), "Servo 1 and 3 share a pin");
-static_assert(!detail::pinsCollide(Servo1Signal, Servo4Signal), "Servo 1 and 4 share a pin");
-static_assert(!detail::pinsCollide(Servo2Signal, Servo3Signal), "Servo 2 and 3 share a pin");
-static_assert(!detail::pinsCollide(Servo2Signal, Servo4Signal), "Servo 2 and 4 share a pin");
-static_assert(!detail::pinsCollide(Servo3Signal, Servo4Signal), "Servo 3 and 4 share a pin");
-
-static_assert(detail::canDriveOutput(MotorLeftPwm), "The left motor PWM needs an output capable GPIO");
-static_assert(detail::canDriveOutput(MotorRightPwm), "The right motor PWM needs an output capable GPIO");
-static_assert(!detail::pinsCollide(MotorLeftPwm, MotorRightPwm), "Both motors share a PWM pin");
-
-static_assert(detail::isClassicGpio(EncoderLeftA) && detail::isClassicGpio(EncoderLeftB),
-              "The left encoder pins must be GPIOs of the ESP32 classic");
-static_assert(detail::isClassicGpio(EncoderRightA) && detail::isClassicGpio(EncoderRightB),
-              "The right encoder pins must be GPIOs of the ESP32 classic");
-static_assert(!detail::pinsCollide(EncoderLeftA, EncoderLeftB), "The left encoder shares a pin");
-static_assert(!detail::pinsCollide(EncoderRightA, EncoderRightB), "The right encoder shares a pin");
-static_assert(!detail::pinsCollide(EncoderLeftA, EncoderRightA), "Both encoders share the A pin");
-static_assert(!detail::pinsCollide(EncoderLeftA, EncoderRightB), "Both encoders share a pin");
-static_assert(!detail::pinsCollide(EncoderLeftB, EncoderRightA), "Both encoders share a pin");
-static_assert(!detail::pinsCollide(EncoderLeftB, EncoderRightB), "Both encoders share the B pin");
-
-static_assert(detail::canDriveOutput(RgbLedData), "The RGB LED needs an output capable GPIO");
-static_assert(detail::canDriveOutput(HcSr04Trig), "The HC-SR04 trigger needs an output capable GPIO");
-static_assert(detail::isClassicGpio(HcSr04Echo), "The HC-SR04 echo must be a GPIO of the ESP32 classic");
-
-static_assert(detail::isAdc1(LineSensorMuxCommon),
-              "The common output of the line sensor mux must sit on an ADC1 pin (GPIO32 to GPIO39)");
-static_assert(detail::isClassicGpio(LineSensorMuxCommon), "The line sensor mux common must be a GPIO");
-
-// No two direct signals of the board may share a GPIO.
 static_assert(detail::pinsAreUnique({
-    I2cSda, I2cScl,
+    BootFlash, Uart0Tx, Uart0Rx, I2cSda, I2cScl,
     Servo1Signal, Servo2Signal, Servo3Signal, Servo4Signal,
-    MotorLeftPwm, MotorRightPwm,
+    MotorLeftIn1, MotorLeftIn2, MotorRightIn1, MotorRightIn2,
     EncoderLeftA, EncoderLeftB, EncoderRightA, EncoderRightB,
-    RgbLedData, HcSr04Trig, HcSr04Echo, LineSensorMuxCommon
-}), "Two signals share a pin");
-
-// Every pin that drives an output must be safe at boot, so the board always
-// comes up in a defined state.
-static_assert(detail::isSafeAtBoot(Servo1Signal), "A servo pin must be safe at boot");
-static_assert(detail::isSafeAtBoot(Servo2Signal), "A servo pin must be safe at boot");
-static_assert(detail::isSafeAtBoot(Servo3Signal), "A servo pin must be safe at boot");
-static_assert(detail::isSafeAtBoot(Servo4Signal), "A servo pin must be safe at boot");
-static_assert(detail::isSafeAtBoot(MotorLeftPwm), "A motor PWM pin must be safe at boot");
-static_assert(detail::isSafeAtBoot(MotorRightPwm), "A motor PWM pin must be safe at boot");
-static_assert(detail::isSafeAtBoot(RgbLedData), "The RGB pin must be safe at boot");
-static_assert(detail::isSafeAtBoot(HcSr04Trig), "The HC-SR04 trigger must be safe at boot");
-
-// The expander lines are all different, so no two peripherals share a bit.
-static_assert(ExpanderMuxSelect0 != ExpanderMuxSelect1, "Two expander lines share a bit");
-static_assert(ExpanderMuxSelect0 != ExpanderMuxSelect2, "Two expander lines share a bit");
-static_assert(ExpanderMuxSelect1 != ExpanderMuxSelect2, "Two expander lines share a bit");
-static_assert(ExpanderMotorLeftIn1 != ExpanderMotorLeftIn2, "Two expander lines share a bit");
-static_assert(ExpanderMotorRightIn1 != ExpanderMotorRightIn2, "Two expander lines share a bit");
-static_assert(ExpanderMotorLeftIn1 != ExpanderMotorRightIn1, "Two expander lines share a bit");
-static_assert(ExpanderMotorLeftIn1 != ExpanderMotorRightIn2, "Two expander lines share a bit");
-static_assert(ExpanderMotorLeftIn2 != ExpanderMotorRightIn1, "Two expander lines share a bit");
-static_assert(ExpanderMotorLeftIn2 != ExpanderMotorRightIn2, "Two expander lines share a bit");
-static_assert(ExpanderMuxSelect0 != ExpanderDriverEnable, "Two expander lines share a bit");
-static_assert(ExpanderMuxSelect1 != ExpanderDriverEnable, "Two expander lines share a bit");
-static_assert(ExpanderMuxSelect2 != ExpanderDriverEnable, "Two expander lines share a bit");
-static_assert(ExpanderMotorLeftIn1 != ExpanderDriverEnable, "Two expander lines share a bit");
-static_assert(ExpanderMotorLeftIn2 != ExpanderDriverEnable, "Two expander lines share a bit");
-static_assert(ExpanderMotorRightIn1 != ExpanderDriverEnable, "Two expander lines share a bit");
-static_assert(ExpanderMotorRightIn2 != ExpanderDriverEnable, "Two expander lines share a bit");
-
-// The expander has 16 outputs, the table uses eight of them.
-static_assert(ExpanderDriverEnable >= 0 && ExpanderDriverEnable < 16,
-              "The expander line numbers must stay inside the MCP23017");
+    RgbLedData, HcSr04Trig, HcSr04Echo,
+    LineSensorEye1, LineSensorEye2, LineSensorEye3, LineSensorEye4, LineSensorEye5
+}), "Two board signals share a GPIO");
 
 }  // namespace WindifySrcKitPins
