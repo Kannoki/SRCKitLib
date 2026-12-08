@@ -8,9 +8,11 @@ public:
     void setSpeed(float speedRpm, float minSpeedRpm);
     void moveCentimeters(float distanceCm, bool brake);
     void moveForSeconds(float seconds, bool brake);
-    void followLineUntilEnd();
+    void followLineUntilEnd(bool turnBack = false);
 
 private:
+    bool moveWheels(float leftCm, float rightCm);
+    void brakeMotors();
     void stop();
     void finishMove(bool brake);
 

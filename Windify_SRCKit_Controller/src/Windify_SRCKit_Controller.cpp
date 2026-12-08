@@ -1,6 +1,7 @@
 #include "Windify_SRCKit_Controller.h"
 
 #include <Arduino.h>
+#include <esp_bt.h>
 #include <esp_bt_main.h>
 #include <esp_gap_bt_api.h>
 #include <esp_hidh_api.h>
@@ -272,6 +273,15 @@ void handleGapEvent(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
 
 bool windifySrcKitControllerBegin() {
     if (started) return true;
+
+    // This host uses Classic Bluetooth only for the entire boot.
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) {
+        const esp_err_t result = esp_bt_mem_release(ESP_BT_MODE_BLE);
+        if (result != ESP_OK && result != ESP_ERR_NOT_FOUND) {
+            Serial.print("Controller: could not release unused BLE memory: ");
+            Serial.println(esp_err_to_name(result));
+        }
+    }
 
     if (!btStartMode(BT_MODE_CLASSIC_BT)) {
         Serial.println("Controller: failed to start Bluetooth Classic");

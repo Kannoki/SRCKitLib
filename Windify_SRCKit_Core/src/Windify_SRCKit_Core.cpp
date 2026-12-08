@@ -1,5 +1,4 @@
 #include "Windify_SRCKit_Core.h"
-#include <Wire.h>
 
 namespace {
 void (*tasks[4])() = {};
@@ -11,13 +10,6 @@ void (*inputPoll)() = nullptr;
 // library already owns the primary slot).
 void (*additionalPolls[4])() = {};
 unsigned int additionalPollCount = 0;
-}
-
-void windifySrcKitBegin() {
-    using namespace WindifySrcKitPins;
-    if (I2cSda != Unassigned && I2cScl != Unassigned) {
-        Wire.begin(I2cSda, I2cScl);
-    }
 }
 
 void windifySrcKitRegisterTask(void (*task)()) {

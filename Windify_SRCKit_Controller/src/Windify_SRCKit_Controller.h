@@ -24,6 +24,8 @@ struct WindifySrcKitControllerState {
 // The SRC Kit talks to the DualShock 4 over Bluetooth Classic HID, so the
 // sketch has to be built with the Windify ESP32 Classic HID SDK. Returns
 // false when the Bluetooth stack could not be brought up.
+// Unused BLE memory is released before startup; BLE cannot be enabled later
+// in the same boot.
 bool windifySrcKitControllerBegin();
 
 // Number of steps the analog sticks take to reach their target. A higher

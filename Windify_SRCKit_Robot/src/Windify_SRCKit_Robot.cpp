@@ -56,40 +56,46 @@ void WindifySrcKitRobot::setSpeed(float speedRpm, float minSpeedRpm) {
 void WindifySrcKitRobot::moveCentimeters(float distanceCm, bool brake) {
     if (!ready_ || moving_ || speedRpm_ <= 0.0f || !isfinite(distanceCm) || distanceCm <= 0.0f) return;
 
+    moving_ = true;
+    moveWheels(distanceCm, distanceCm);
+    finishMove(brake);
+}
+
+bool WindifySrcKitRobot::moveWheels(float leftCm, float rightCm) {
     struct WheelTravel {
         int motor;
-        float countsPerCm;
-        uint32_t startCount;
-        float furthestCount;
-        unsigned long lastProgress;
-        bool reached;
+        float distanceCm;
+        float countsPerCm = 0.0f;
+        float targetCount = 0.0f;
+        uint32_t startCount = 0;
+        float furthestCount = 0.0f;
+        unsigned long lastProgress = 0;
+        bool reached = false;
     };
     const float circumferenceCm = Pi * (wheelDiameterMm_ / 10.0f);
     const unsigned long start = millis();
-    WheelTravel wheels[] = {
-        {leftMotor_, windifySrcKitMotorCountsPerWheelRevolution(leftMotor_) / circumferenceCm,
-         static_cast<uint32_t>(windifySrcKitMotorCount(leftMotor_)), 0.0f, start, false},
-        {rightMotor_, windifySrcKitMotorCountsPerWheelRevolution(rightMotor_) / circumferenceCm,
-         static_cast<uint32_t>(windifySrcKitMotorCount(rightMotor_)), 0.0f, start, false},
-    };
-    for (const auto &wheel : wheels) {
-        const float targetCount = distanceCm * wheel.countsPerCm;
+    WheelTravel wheels[] = {{leftMotor_, leftCm}, {rightMotor_, rightCm}};
+    for (auto &wheel : wheels) {
+        wheel.countsPerCm = windifySrcKitMotorCountsPerWheelRevolution(wheel.motor) / circumferenceCm;
+        wheel.targetCount = fabsf(wheel.distanceCm) * wheel.countsPerCm;
         // Read the signed change from the starting count across rollover.
-        if (!isfinite(targetCount) || targetCount <= 0.0f || targetCount >= 2147483648.0f) return;
+        if (!isfinite(wheel.targetCount) || wheel.targetCount <= 0.0f || wheel.targetCount >= 2147483648.0f) {
+            return false;
+        }
+        wheel.startCount = windifySrcKitMotorCount(wheel.motor);
+        wheel.lastProgress = start;
     }
 
-    moving_ = true;
     unsigned long lastControl = start - ControlPeriodMs;
     while (speedRpm_ > 0.0f) {
         const unsigned long now = millis();
         const bool updateSpeed = now - lastControl >= ControlPeriodMs;
         if (updateSpeed) lastControl = now;
-        bool stalled = false;
         for (auto &wheel : wheels) {
             if (wheel.reached) continue;
             const uint32_t count = windifySrcKitMotorCount(wheel.motor);
             const float travelCount = fabsf(static_cast<int32_t>(count - wheel.startCount));
-            const float remainingCount = distanceCm * wheel.countsPerCm - travelCount;
+            const float remainingCount = wheel.targetCount - travelCount;
             if (remainingCount <= 0.0f) {
                 windifySrcKitMotorStop(wheel.motor);
                 wheel.reached = true;
@@ -99,22 +105,19 @@ void WindifySrcKitRobot::moveCentimeters(float distanceCm, bool brake) {
                 wheel.furthestCount = travelCount;
                 wheel.lastProgress = now;
             }
-            if (now - wheel.lastProgress >= EncoderStallTimeoutMs) {
-                stalled = true;
-                break;
-            }
+            if (now - wheel.lastProgress >= EncoderStallTimeoutMs) return false;
             if (updateSpeed) {
                 const float pace = fminf(1.0f, remainingCount / (wheel.countsPerCm * SlowdownDistanceCm));
                 // A zero minimum disables the ramp so the target RPM never
                 // tapers down to a duty too small to move the last counts.
                 const float rpm = minSpeedRpm_ > 0.0f ? minSpeedRpm_ + (speedRpm_ - minSpeedRpm_) * pace : speedRpm_;
-                windifySrcKitMotorSetRpm(wheel.motor, rpm);
+                windifySrcKitMotorSetRpm(wheel.motor, copysignf(rpm, wheel.distanceCm));
             }
         }
-        if (stalled || (wheels[0].reached && wheels[1].reached)) break;
+        if (wheels[0].reached && wheels[1].reached) return true;
         windifySrcKitDelay(1);
     }
-    finishMove(brake);
+    return false;
 }
 
 void WindifySrcKitRobot::moveForSeconds(float seconds, bool brake) {
@@ -138,23 +141,40 @@ void WindifySrcKitRobot::moveForSeconds(float seconds, bool brake) {
     finishMove(brake);
 }
 
-void WindifySrcKitRobot::followLineUntilEnd() {
+void WindifySrcKitRobot::followLineUntilEnd(bool turnBack) {
     if (!ready_ || moving_ || !windifySrcKitLineSensorReady()) return;
     moving_ = true;
     unsigned long lastLine = millis();
     unsigned long lastControl = lastLine - ControlPeriodMs;
+    bool markerArmed = true;
     while (speedRpm_ > 0.0f && windifySrcKitLineSensorReady()) {
         const unsigned long now = millis();
         const uint32_t mask = windifySrcKitLineSensorMask();
         if (!windifySrcKitLineSensorReady()) break;
-        if (mask == AllLineEyes) {
-            finishMove(true);
-            return;
+        if (mask == AllLineEyes && markerArmed) {
+            if (!turnBack) {
+                finishMove(true);
+                return;
+            }
+            brakeMotors();
+
+            // A half turn traces pi times half the track width on each wheel.
+            const float arcCm = Pi * (trackWidthMm_ / 20.0f);
+            const bool turned = moveWheels(arcCm, -arcCm);
+            brakeMotors();
+            if (!turned) break;
+
+            // Wait until we see the line again before accepting a new marker.
+            markerArmed = false;
+            lastLine = millis();
+            lastControl = lastLine - ControlPeriodMs;
+            continue;
         }
         if (mask == 0) {
             stop();
             if (now - lastLine >= LineLostTimeoutMs) break;
         } else {
+            if (mask != AllLineEyes) markerArmed = true;
             lastLine = now;
             if (now - lastControl >= ControlPeriodMs) {
                 lastControl = now;
@@ -172,13 +192,16 @@ void WindifySrcKitRobot::followLineUntilEnd() {
 }
 
 void WindifySrcKitRobot::finishMove(bool brake) {
-    if (brake) {
-        windifySrcKitMotorBrake(leftMotor_);
-        windifySrcKitMotorBrake(rightMotor_);
-        windifySrcKitDelay(BrakeHoldMs);
-    }
-    stop();
+    if (brake) brakeMotors();
+    else stop();
     moving_ = false;
+}
+
+void WindifySrcKitRobot::brakeMotors() {
+    windifySrcKitMotorBrake(leftMotor_);
+    windifySrcKitMotorBrake(rightMotor_);
+    windifySrcKitDelay(BrakeHoldMs);
+    stop();
 }
 
 void WindifySrcKitRobot::stop() {
