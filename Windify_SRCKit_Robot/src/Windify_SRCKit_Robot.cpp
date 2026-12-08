@@ -9,6 +9,7 @@ constexpr unsigned long LineLostTimeoutMs = 200;
 constexpr unsigned long EncoderStallTimeoutMs = 750;
 constexpr unsigned long BrakeHoldMs = 50;
 constexpr unsigned long ControlPeriodMs = 25;
+constexpr uint32_t AllLineEyes = (1UL << WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT) - 1;
 constexpr float Pi = 3.14159265f;
 constexpr float SlowdownDistanceCm = 5.0f;
 constexpr float YawRadiansPerSecondPerError = 0.4f;
@@ -144,7 +145,13 @@ void WindifySrcKitRobot::followLineUntilEnd() {
     unsigned long lastControl = lastLine - ControlPeriodMs;
     while (speedRpm_ > 0.0f && windifySrcKitLineSensorReady()) {
         const unsigned long now = millis();
-        if (windifySrcKitLineSensorLineLost()) {
+        const uint32_t mask = windifySrcKitLineSensorMask();
+        if (!windifySrcKitLineSensorReady()) break;
+        if (mask == AllLineEyes) {
+            finishMove(true);
+            return;
+        }
+        if (mask == 0) {
             stop();
             if (now - lastLine >= LineLostTimeoutMs) break;
         } else {
@@ -161,8 +168,7 @@ void WindifySrcKitRobot::followLineUntilEnd() {
         }
         windifySrcKitDelay(1);
     }
-    stop();
-    moving_ = false;
+    finishMove(false);
 }
 
 void WindifySrcKitRobot::finishMove(bool brake) {
