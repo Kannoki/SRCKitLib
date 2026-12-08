@@ -28,6 +28,10 @@ constexpr float DistanceExponent = 1.4f;
 
 constexpr unsigned long DefaultSampleIntervalMillis = 2;
 
+// Sum of the darkness of all eyes below which the analog position counts the
+// line as lost.
+constexpr float MinDarknessSum = 0.35f;
+
 // The mux has eight channels, five of them carry an eye.
 constexpr int MaxChannelCount = 8;
 
@@ -43,8 +47,21 @@ struct LineSensorState {
     // Latest raw reading of every eye, in ADC counts.
     int eyeRaw[WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT] = {};
 
-    // Detection threshold, in ADC counts.
-    int threshold = PeakDistanceCounts;
+    // True when every eye is read from its own pin instead of the mux.
+    bool direct = false;
+
+    // Detection threshold of every eye, in ADC counts.
+    int threshold[WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT] = {};
+
+    // Calibration: extremes of every eye and the polarity reference.
+    bool calibrating = false;
+    bool calibrated = false;
+    int calMin[WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT] = {};
+    int calMax[WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT] = {};
+    int calCentreStart = 0;
+
+    // Last analog position computed while the line was seen.
+    float lastPosition = 0.0f;
 
     // Last error that was computed while at least one eye saw the line.
     float lastError = 0.0f;
@@ -105,9 +122,42 @@ int thresholdForDistance(float distanceMm) {
  * @param raw Raw reading of the eye.
  * @return True when the eye sees the line.
  */
-bool rawMeansLine(int raw) {
-    const bool line = raw < sensor.threshold;
+bool rawMeansLine(int index, int raw) {
+    const bool line = raw < sensor.threshold[index];
     return sensor.config.inverted ? !line : line;
+}
+
+/**
+ * Set the same threshold on every eye.
+ * @param counts Threshold in ADC counts.
+ */
+void setAllThresholds(int counts) {
+    for (int &threshold : sensor.threshold) threshold = counts;
+}
+
+/**
+ * Store one reading of an eye and feed the running calibration.
+ * @param index Eye index.
+ * @param raw Raw reading of the eye.
+ */
+void storeReading(int index, int raw) {
+    sensor.eyeRaw[index] = raw;
+    sensor.eyeState[index] = rawMeansLine(index, raw);
+    if (!sensor.calibrating) return;
+    if (raw < sensor.calMin[index]) sensor.calMin[index] = raw;
+    if (raw > sensor.calMax[index]) sensor.calMax[index] = raw;
+}
+
+/**
+ * Run one scan cycle with every eye on its own ADC pin.
+ */
+void scanEyesDirect() {
+    const unsigned long startedAt = micros();
+    for (int index = 0; index < sensor.config.channelCount; ++index) {
+        storeReading(index, analogRead(sensor.config.eyePins[index]));
+    }
+    sensor.scanCount++;
+    sensor.lastScanMicros = micros() - startedAt;
 }
 
 /**
@@ -120,6 +170,10 @@ bool rawMeansLine(int raw) {
  * reported through the ready flag.
  */
 void scanEyes() {
+    if (sensor.direct) {
+        scanEyesDirect();
+        return;
+    }
     const unsigned long startedAt = micros();
     const int channels = sensor.config.channelCount;
 
@@ -132,9 +186,7 @@ void scanEyes() {
             return;
         }
         delayMicroseconds(sensor.config.settleMicros);
-        const int raw = analogRead(sensor.config.adcPin);
-        sensor.eyeRaw[index] = raw;
-        sensor.eyeState[index] = rawMeansLine(raw);
+        storeReading(index, analogRead(sensor.config.adcPin));
     }
 
     sensor.muxFailed = false;
@@ -168,10 +220,30 @@ void registerPollOnce() {
  * @return True when the configuration can be used.
  */
 bool wiringUsable(const WindifySrcKitLineSensorConfig &config) {
-    if (config.adcPin == Unassigned) return false;
     if (config.channelCount <= 0 || config.channelCount > MaxChannelCount) return false;
     if (config.channelCount > WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT) return false;
+    if (config.adcPin != Unassigned) return true;
+    // Direct wiring: every eye that is read needs its own, distinct pin.
+    for (int index = 0; index < config.channelCount; ++index) {
+        if (config.eyePins[index] == Unassigned) return false;
+        for (int other = 0; other < index; ++other) {
+            if (config.eyePins[other] == config.eyePins[index]) return false;
+        }
+    }
     return true;
+}
+
+/**
+ * Darkness of an eye after calibration: 0 over the ground, 1 over the line.
+ * @param index Eye index.
+ * @return Darkness, clamped to 0..1.
+ */
+float eyeDarkness(int index) {
+    const float span = static_cast<float>(sensor.calMax[index] - sensor.calMin[index]);
+    if (span <= 0.0f) return 0.0f;
+    const float high = (sensor.eyeRaw[index] - sensor.calMin[index]) / span;
+    // A line that reads low is dark when the reading is close to the minimum.
+    return clampFloat(sensor.config.inverted ? high : 1.0f - high, 0.0f, 1.0f);
 }
 
 }  // namespace
@@ -188,15 +260,25 @@ bool windifySrcKitLineSensorBegin(const WindifySrcKitLineSensorConfig &config) {
         sensor.config.sampleIntervalMillis = DefaultSampleIntervalMillis;
     }
 
+    sensor.direct = config.adcPin == Unassigned;
     analogReadResolution(12);
-    analogSetPinAttenuation(config.adcPin, ADC_11db);
+    if (sensor.direct) {
+        for (int index = 0; index < config.channelCount; ++index) {
+            analogSetPinAttenuation(config.eyePins[index], ADC_11db);
+        }
+    } else {
+        analogSetPinAttenuation(config.adcPin, ADC_11db);
+    }
 
     for (int index = 0; index < WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT; ++index) {
         sensor.eyeState[index] = false;
         sensor.eyeRaw[index] = 0;
     }
 
-    sensor.threshold = thresholdForDistance(sensor.config.calibrationDistanceMm);
+    setAllThresholds(thresholdForDistance(sensor.config.calibrationDistanceMm));
+    sensor.calibrating = false;
+    sensor.calibrated = false;
+    sensor.lastPosition = 0.0f;
     sensor.lastError = 0.0f;
     sensor.lastNormalizedError = 0.0f;
     sensor.lastSampleMs = 0;
@@ -205,9 +287,9 @@ bool windifySrcKitLineSensorBegin(const WindifySrcKitLineSensorConfig &config) {
     sensor.muxFailed = false;
     sensor.ready = true;
 
-    // The expander drives the select lines of the mux, so it has to be up
+    // In mux wiring the expander drives the select lines, so it has to be up
     // before the first scan.
-    if (!windifySrcKitExpanderBegin()) {
+    if (!sensor.direct && !windifySrcKitExpanderBegin()) {
         sensor.ready = false;
         return false;
     }
@@ -233,7 +315,8 @@ bool windifySrcKitLineSensorBegin(float calibrationDistanceMm, uint32_t settleMi
 bool windifySrcKitLineSensorSetCalibrationDistance(float distanceMm) {
     if (distanceMm < MinDistanceMm || distanceMm > MaxDistanceMm) return false;
     sensor.config.calibrationDistanceMm = distanceMm;
-    sensor.threshold = thresholdForDistance(distanceMm);
+    setAllThresholds(thresholdForDistance(distanceMm));
+    sensor.calibrated = false;
     return true;
 }
 
@@ -242,11 +325,75 @@ float windifySrcKitLineSensorCalibrationDistance() {
 }
 
 int windifySrcKitLineSensorThreshold() {
-    return sensor.threshold;
+    return sensor.threshold[0];
+}
+
+int windifySrcKitLineSensorEyeThreshold(int index) {
+    if (index < 0 || index >= WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT) return 0;
+    return sensor.threshold[index];
 }
 
 void windifySrcKitLineSensorSetThreshold(int counts) {
-    sensor.threshold = counts < 0 ? 0 : (counts > MaxAdcCounts ? MaxAdcCounts : counts);
+    setAllThresholds(counts < 0 ? 0 : (counts > MaxAdcCounts ? MaxAdcCounts : counts));
+    sensor.calibrated = false;
+}
+
+void windifySrcKitLineSensorCalibrationBegin() {
+    if (!sensor.ready) return;
+    for (int index = 0; index < WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT; ++index) {
+        sensor.calMin[index] = MaxAdcCounts;
+        sensor.calMax[index] = 0;
+    }
+    sensor.calibrating = true;
+    scanEyes();
+    sensor.calCentreStart = sensor.eyeRaw[WindifySrcKitLineSensorEyeCentre];
+}
+
+bool windifySrcKitLineSensorCalibrationEnd(int minContrastCounts) {
+    if (!sensor.calibrating) return false;
+    sensor.calibrating = false;
+
+    const int count = sensor.config.channelCount;
+    for (int index = 0; index < count; ++index) {
+        if (sensor.calMax[index] - sensor.calMin[index] < minContrastCounts) return false;
+    }
+
+    // The centre eye started over the line: the side of its range it started
+    // on tells whether the line reads low or high.
+    const int centre = WindifySrcKitLineSensorEyeCentre;
+    if (centre < count) {
+        sensor.config.inverted = (sensor.calCentreStart - sensor.calMin[centre]) >
+                                 (sensor.calMax[centre] - sensor.calCentreStart);
+    }
+    for (int index = 0; index < count; ++index) {
+        sensor.threshold[index] = (sensor.calMin[index] + sensor.calMax[index]) / 2;
+    }
+    sensor.calibrated = true;
+    sensor.lastPosition = 0.0f;
+    scanEyes();
+    return true;
+}
+
+bool windifySrcKitLineSensorCalibrated() {
+    return sensor.calibrated;
+}
+
+bool windifySrcKitLineSensorCalibrating() {
+    return sensor.calibrating;
+}
+
+int windifySrcKitLineSensorCalibrationMin(int index) {
+    if (index < 0 || index >= WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT) return 0;
+    return sensor.calMin[index];
+}
+
+int windifySrcKitLineSensorCalibrationMax(int index) {
+    if (index < 0 || index >= WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT) return 0;
+    return sensor.calMax[index];
+}
+
+bool windifySrcKitLineSensorInverted() {
+    return sensor.config.inverted;
 }
 
 bool windifySrcKitLineSensorReadEye(int index) {
@@ -324,6 +471,23 @@ float windifySrcKitLineSensorErrorNormalized() {
     const float normalized = error / active;
     sensor.lastNormalizedError = normalized;
     return normalized;
+}
+
+float windifySrcKitLineSensorPosition() {
+    if (!sensor.ready) return 0.0f;
+    if (!sensor.calibrated) return windifySrcKitLineSensorErrorNormalized();
+    sampleEyes();
+
+    float weighted = 0.0f;
+    float total = 0.0f;
+    for (int index = 0; index < sensor.config.channelCount; ++index) {
+        const float darkness = eyeDarkness(index);
+        weighted += darkness * WINDIFY_SRCKIT_LINE_SENSOR_EYE_WEIGHTS[index];
+        total += darkness;
+    }
+    if (total < MinDarknessSum) return sensor.lastPosition;
+    sensor.lastPosition = weighted / total;
+    return sensor.lastPosition;
 }
 
 bool windifySrcKitLineSensorLineLost() {

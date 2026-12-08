@@ -11,4 +11,11 @@ enum Pin : int {
 
 constexpr Pin LineSensorMuxCommon = Gpio32;
 
+// Direct wiring is left unassigned so the mux tests keep the old defaults.
+constexpr Pin LineSensorEye1 = Unassigned;
+constexpr Pin LineSensorEye2 = Unassigned;
+constexpr Pin LineSensorEye3 = Unassigned;
+constexpr Pin LineSensorEye4 = Unassigned;
+constexpr Pin LineSensorEye5 = Unassigned;
+
 }  // namespace WindifySrcKitPins

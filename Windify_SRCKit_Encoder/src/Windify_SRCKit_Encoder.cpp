@@ -7,7 +7,8 @@ namespace {
 
 using namespace WindifySrcKitPins;
 
-// PWM configuration of the H-bridge enable inputs.
+// PWM configuration of the H-bridge inputs. 20 kHz is above the audible
+// range and well inside the 200 kHz limit of the DRV8871.
 constexpr uint32_t PwmFrequency = 20000;
 constexpr uint8_t PwmResolution = 8;
 constexpr uint32_t PwmMaxDuty = (1UL << PwmResolution) - 1;
@@ -15,16 +16,27 @@ constexpr uint32_t PwmMaxDuty = (1UL << PwmResolution) - 1;
 // Sampling window of the encoder, in milliseconds.
 constexpr unsigned long EncoderSampleInterval = 20;
 
+// A single channel encoder that has not pulsed for this long reads 0 RPM.
+constexpr uint32_t SingleChannelStallMicros = 500000;
+
 // Timestamp of the last encoder speed window. Shared by all motors so every
 // motor reports a speed over the same window.
 unsigned long lastEncoderSampleMs = 0;
+
+// Guards the pulse timing shared between the encoder ISR and the sampler.
+portMUX_TYPE encoderMux = portMUX_INITIALIZER_UNLOCKED;
 
 struct MotorState {
     bool ready = false;
     WindifySrcKitMotorConfig config;
 
-    // LEDC channel used for the PWM output.
+    // True when the motor runs on a two-input bridge (IN1/IN2 PWM).
+    bool twoInput = false;
+
+    // LEDC channels used on Arduino ESP32 core 2.x. Core 3.x allocates the
+    // channels by itself and addresses them by pin.
     uint8_t pwmChannel = 0;
+    uint8_t in2Channel = 0;
     bool pwmAttached = false;
 
     // True when the direction of the motor is driven through the I2C
@@ -33,13 +45,25 @@ struct MotorState {
     // Index of the motor on the expander that carries the direction inputs.
     int expanderMotorIndex = -1;
 
+    // Last requested duty, -100..100 percent.
+    float lastPercent = 0.0f;
+    // Sign of the last drive direction. The single channel encoder ISR uses
+    // it to sign the pulses, so it keeps its value while the motor coasts.
+    volatile int8_t direction = 1;
+
     // Encoder decoding state.
     bool encoderReady = false;
+    bool singleChannel = false;
     uint8_t lastAB = 0;
     volatile uint32_t rawCount = 0;
     uint32_t countOffset = 0;
     uint32_t lastSampleCount = 0;
     float rpm = 0.0f;
+
+    // Single channel pulse timing, written by the ISR.
+    volatile bool edgeSeen = false;
+    volatile uint32_t lastEdgeMicros = 0;
+    volatile uint32_t periodMicros = 0;
 };
 
 MotorState motors[WINDIFY_SRCKIT_MOTOR_COUNT];
@@ -74,13 +98,26 @@ bool attachPwm(uint8_t channel, int pin) {
 #endif
 }
 
-void writePwm(const MotorState &motor, uint32_t duty) {
-    if (!motor.pwmAttached) return;
+void writePwmOutput(int pin, uint8_t channel, uint32_t duty) {
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
-    ledcWrite(motor.config.pwmPin, duty);
+    static_cast<void>(channel);
+    ledcWrite(pin, duty);
 #else
-    ledcWrite(motor.pwmChannel, duty);
+    static_cast<void>(pin);
+    ledcWrite(channel, duty);
 #endif
+}
+
+void writePwm(const MotorState &motor, uint32_t duty) {
+    if (!motor.pwmAttached || motor.twoInput) return;
+    writePwmOutput(motor.config.pwmPin, motor.pwmChannel, duty);
+}
+
+// Drive both inputs of a two-input bridge.
+void writeInputs(const MotorState &motor, uint32_t in1Duty, uint32_t in2Duty) {
+    if (!motor.pwmAttached || !motor.twoInput) return;
+    writePwmOutput(motor.config.in1Pin, motor.pwmChannel, in1Duty);
+    writePwmOutput(motor.config.in2Pin, motor.in2Channel, in2Duty);
 }
 
 void setStandby(MotorState &motor, bool enable) {
@@ -109,8 +146,44 @@ void ARDUINO_ISR_ATTR captureEncoderEdge(void *arg) {
     motor.lastAB = state;
 }
 
+// One rising edge of a single channel encoder: one pulse, signed by the
+// direction the motor is driven in.
+void ARDUINO_ISR_ATTR captureEncoderPulse(void *arg) {
+    auto &motor = *static_cast<MotorState *>(arg);
+    const uint32_t now = micros();
+    portENTER_CRITICAL_ISR(&encoderMux);
+    const uint32_t since = now - motor.lastEdgeMicros;
+    if (!motor.edgeSeen || since >= motor.config.encoderDebounceMicros) {
+        motor.periodMicros = motor.edgeSeen ? since : 0;
+        motor.lastEdgeMicros = now;
+        motor.edgeSeen = true;
+        motor.rawCount = motor.rawCount + static_cast<int32_t>(motor.direction);
+    }
+    portEXIT_CRITICAL_ISR(&encoderMux);
+}
+
 float countsPerWheelRevolution(const WindifySrcKitMotorConfig &config) {
     return config.pulsesPerRevolution * (config.encoderOnOutputShaft ? 1.0f : config.gearRatio);
+}
+
+// Speed of a single channel encoder from the time between pulses. Counting
+// pulses over a 20 ms window would only see one or two slots of a 20 slot
+// disc, so the period gives a far finer reading.
+float singleChannelRpm(MotorState &motor, float countsPerTurn) {
+    portENTER_CRITICAL(&encoderMux);
+    const bool seen = motor.edgeSeen;
+    const uint32_t lastEdge = motor.lastEdgeMicros;
+    uint32_t period = motor.periodMicros;
+    portEXIT_CRITICAL(&encoderMux);
+
+    if (!seen || period == 0) return 0.0f;
+    const uint32_t sinceEdge = micros() - lastEdge;
+    if (sinceEdge >= SingleChannelStallMicros) return 0.0f;
+    // A wheel that slows down has not pulsed for longer than its last period,
+    // so the elapsed time bounds the speed from above.
+    if (sinceEdge > period) period = sinceEdge;
+    const float rpm = 60000000.0f / (static_cast<float>(period) * countsPerTurn);
+    return motor.direction < 0 ? -rpm : rpm;
 }
 
 void sampleEncoders() {
@@ -126,7 +199,9 @@ void sampleEncoders() {
         motor.lastSampleCount = count;
         const float countsPerTurn = countsPerWheelRevolution(motor.config);
         if (countsPerTurn <= 0.0f) continue;
-        const float measured = (counted / countsPerTurn) * 60000.0f / elapsed;
+        const float measured = motor.singleChannel ?
+            singleChannelRpm(motor, countsPerTurn) :
+            (counted / countsPerTurn) * 60000.0f / elapsed;
         motor.rpm = motor.config.invertEncoder ? -measured : measured;
     }
 }
@@ -137,22 +212,88 @@ void registerPollOnce() {
     pollRegistered = true;
 }
 
+// Every GPIO a motor configuration claims.
+constexpr int ClaimedPinCount = 7;
+void claimedPins(const WindifySrcKitMotorConfig &config, bool twoInput, int (&pins)[ClaimedPinCount]) {
+    pins[0] = twoInput ? config.in1Pin : config.pwmPin;
+    pins[1] = twoInput ? config.in2Pin : Unassigned;
+    pins[2] = twoInput ? Unassigned : config.directionPin;
+    pins[3] = config.standbyPin;
+    pins[4] = config.encoderAPin;
+    pins[5] = config.encoderBPin;
+    pins[6] = Unassigned;
+}
+
+bool pinsOverlap(const int (&a)[ClaimedPinCount], const int (&b)[ClaimedPinCount]) {
+    for (const int pin : a) {
+        if (pin == Unassigned) continue;
+        for (const int other : b) {
+            if (pin == other) return true;
+        }
+    }
+    return false;
+}
+
+bool pinsDistinct(const int (&pins)[ClaimedPinCount]) {
+    for (int first = 0; first < ClaimedPinCount; ++first) {
+        if (pins[first] == Unassigned) continue;
+        for (int second = first + 1; second < ClaimedPinCount; ++second) {
+            if (pins[first] == pins[second]) return false;
+        }
+    }
+    return true;
+}
+
+// Duty in LEDC counts for a request of 0..100 percent, scaled by the duty
+// limit of the motor.
+uint32_t dutyFor(const MotorState &motor, float magnitudePercent) {
+    float limit = motor.config.maxDutyPercent;
+    if (!(limit > 0.0f) || limit > 100.0f) limit = 100.0f;
+    const float duty = magnitudePercent * limit / 100.0f * PwmMaxDuty / 100.0f;
+    if (duty <= 0.0f) return 0;
+    if (duty >= PwmMaxDuty) return PwmMaxDuty;
+    return static_cast<uint32_t>(duty + 0.5f);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // Motor control
 // ---------------------------------------------------------------------------
 
+WindifySrcKitMotorConfig windifySrcKitMotorDefaultConfig(int index) {
+    WindifySrcKitMotorConfig config;
+    const bool left = index == 0;
+    if (index != 0 && index != 1) return config;
+    config.in1Pin = left ? MotorLeftIn1 : MotorRightIn1;
+    config.in2Pin = left ? MotorLeftIn2 : MotorRightIn2;
+    config.pwmPin = left ? MotorLeftPwm : MotorRightPwm;
+    config.directionPin = left ? MotorLeftDirection : MotorRightDirection;
+    config.standbyPin = MotorStandby;
+    config.encoderAPin = left ? EncoderLeftA : EncoderRightA;
+    config.encoderBPin = left ? EncoderLeftB : EncoderRightB;
+    return config;
+}
+
 bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) {
     if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return false;
-    if (config.pwmPin == Unassigned) return false;
-    if (config.encoderAPin != Unassigned && config.encoderAPin == config.encoderBPin) return false;
+
+    const bool hasIn1 = config.in1Pin != Unassigned;
+    const bool hasIn2 = config.in2Pin != Unassigned;
+    if (hasIn1 != hasIn2) return false;
+    const bool twoInput = hasIn1 && hasIn2;
+    if (!twoInput && config.pwmPin == Unassigned) return false;
+    if (config.encoderAPin == Unassigned && config.encoderBPin != Unassigned) return false;
+
+    int pins[ClaimedPinCount];
+    claimedPins(config, twoInput, pins);
+    if (!pinsDistinct(pins)) return false;
 
     MotorState &motor = motors[index];
 
-    // The direction inputs of the SRC Kit sit on the I2C expander, so a motor
-    // either names a direction GPIO or an index on the expander.
-    const bool directionOnExpander = config.directionPin == Unassigned;
+    // A legacy motor either names a direction GPIO or an index on the
+    // expander that carries its direction inputs.
+    const bool directionOnExpander = !twoInput && config.directionPin == Unassigned;
     int expanderMotorIndex = config.expanderMotorIndex;
     if (directionOnExpander) {
         if (expanderMotorIndex < 0) expanderMotorIndex = index;
@@ -165,15 +306,12 @@ bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) 
         if (other == index) continue;
         if (!motors[other].ready) continue;
         const MotorState &used = motors[other];
-        if (config.pwmPin == used.config.pwmPin ||
-            (!directionOnExpander && config.directionPin == used.config.directionPin) ||
-            (directionOnExpander && used.directionOnExpander && expanderMotorIndex == used.expanderMotorIndex) ||
-            (config.standbyPin != Unassigned && config.standbyPin == used.config.standbyPin)) {
+        int usedPins[ClaimedPinCount];
+        claimedPins(used.config, used.twoInput, usedPins);
+        if (pinsOverlap(pins, usedPins)) return false;
+        if (directionOnExpander && used.directionOnExpander &&
+            expanderMotorIndex == used.expanderMotorIndex) {
             return false;
-        }
-        const int usedEncoderPins[] = {used.config.encoderAPin, used.config.encoderBPin};
-        for (const int pin : usedEncoderPins) {
-            if (pin != Unassigned && (config.encoderAPin == pin || config.encoderBPin == pin)) return false;
         }
     }
 
@@ -183,20 +321,35 @@ bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) 
         return false;
     }
 
-    const uint8_t pwmChannel = static_cast<uint8_t>(index);
-    if (!attachPwm(pwmChannel, config.pwmPin)) return false;
+    // Core 2.x channels: two per motor, so a two-input bridge never shares a
+    // channel (and therefore a duty) with another motor.
+    const uint8_t pwmChannel = static_cast<uint8_t>(index * 2);
+    const uint8_t in2Channel = static_cast<uint8_t>(index * 2 + 1);
+    if (twoInput) {
+        if (!attachPwm(pwmChannel, config.in1Pin) || !attachPwm(in2Channel, config.in2Pin)) return false;
+    } else if (!attachPwm(pwmChannel, config.pwmPin)) {
+        return false;
+    }
+
     if (motor.encoderReady) {
         detachInterrupt(motor.config.encoderAPin);
-        detachInterrupt(motor.config.encoderBPin);
+        if (!motor.singleChannel) detachInterrupt(motor.config.encoderBPin);
         motor.encoderReady = false;
     }
     motor.config = config;
+    motor.twoInput = twoInput;
     motor.pwmChannel = pwmChannel;
+    motor.in2Channel = in2Channel;
     motor.pwmAttached = true;
     motor.directionOnExpander = directionOnExpander;
     motor.expanderMotorIndex = expanderMotorIndex;
+    motor.lastPercent = 0.0f;
+    motor.direction = 1;
 
-    if (!directionOnExpander) {
+    if (twoInput) {
+        // Both inputs low: the bridge coasts (and the DRV8871 sleeps).
+        writeInputs(motor, 0, 0);
+    } else if (!directionOnExpander) {
         pinMode(config.directionPin, OUTPUT);
         digitalWrite(config.directionPin, LOW);
     }
@@ -205,15 +358,24 @@ bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) 
         setStandby(motor, false);
     }
 
-    if (config.encoderAPin != Unassigned && config.encoderBPin != Unassigned) {
+    motor.rawCount = 0;
+    motor.countOffset = 0;
+    motor.lastSampleCount = 0;
+    motor.rpm = 0.0f;
+    motor.edgeSeen = false;
+    motor.periodMicros = 0;
+    motor.singleChannel = config.encoderAPin != Unassigned && config.encoderBPin == Unassigned;
+
+    if (motor.singleChannel) {
+        pinMode(config.encoderAPin, INPUT_PULLUP);
+        attachInterruptArg(config.encoderAPin, captureEncoderPulse, &motor, RISING);
+        motor.encoderReady = true;
+        registerPollOnce();
+    } else if (config.encoderAPin != Unassigned) {
         pinMode(config.encoderAPin, INPUT_PULLUP);
         pinMode(config.encoderBPin, INPUT_PULLUP);
-        const uint8_t state = static_cast<uint8_t>((digitalRead(config.encoderAPin) << 1) |
-                                                   (digitalRead(config.encoderBPin) << 0));
-        motor.lastAB = state;
-        motor.rawCount = 0;
-        motor.countOffset = 0;
-        motor.lastSampleCount = 0;
+        motor.lastAB = static_cast<uint8_t>((digitalRead(config.encoderAPin) << 1) |
+                                            (digitalRead(config.encoderBPin) << 0));
         attachInterruptArg(config.encoderAPin, captureEncoderEdge, &motor, CHANGE);
         attachInterruptArg(config.encoderBPin, captureEncoderEdge, &motor, CHANGE);
         motor.encoderReady = true;
@@ -230,10 +392,29 @@ void windifySrcKitMotorSetSpeed(int index, float percent) {
     MotorState &motor = motors[index];
     if (!motor.ready) return;
 
+    if (!(percent == percent)) percent = 0.0f;  // NaN coasts.
     if (percent > 100.0f) percent = 100.0f;
     if (percent < -100.0f) percent = -100.0f;
 
     const bool forward = percent >= 0.0f;
+    const uint32_t duty = dutyFor(motor, forward ? percent : -percent);
+    motor.lastPercent = percent;
+    if (percent > 0.0f) motor.direction = 1;
+    if (percent < 0.0f) motor.direction = -1;
+
+    if (motor.twoInput) {
+        if (duty == 0) {
+            writeInputs(motor, 0, 0);
+        } else if (forward) {
+            // Slow decay: IN1 high, IN2 low for the drive part of the period
+            // and high (brake) for the rest.
+            writeInputs(motor, PwmMaxDuty, PwmMaxDuty - duty);
+        } else {
+            writeInputs(motor, PwmMaxDuty - duty, PwmMaxDuty);
+        }
+        return;
+    }
+
     if (motor.directionOnExpander) {
         // A bus failure leaves the last known direction in place, so the
         // motor coasts rather than changing direction halfway.
@@ -241,10 +422,12 @@ void windifySrcKitMotorSetSpeed(int index, float percent) {
     } else {
         digitalWrite(motor.config.directionPin, forward ? HIGH : LOW);
     }
+    writePwm(motor, duty);
+}
 
-    const uint32_t magnitude = static_cast<uint32_t>((percent < 0.0f ? -percent : percent) *
-                                                     PwmMaxDuty / 100.0f);
-    writePwm(motor, magnitude);
+float windifySrcKitMotorSpeed(int index) {
+    if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return 0.0f;
+    return motors[index].lastPercent;
 }
 
 void windifySrcKitMotorSetRpm(int index, float rpm) {
@@ -259,6 +442,11 @@ void windifySrcKitMotorStop(int index) {
     if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return;
     MotorState &motor = motors[index];
     if (!motor.ready) return;
+    motor.lastPercent = 0.0f;
+    if (motor.twoInput) {
+        writeInputs(motor, 0, 0);
+        return;
+    }
     writePwm(motor, 0);
 }
 
@@ -266,6 +454,12 @@ void windifySrcKitMotorBrake(int index) {
     if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return;
     MotorState &motor = motors[index];
     if (!motor.ready) return;
+    motor.lastPercent = 0.0f;
+    if (motor.twoInput) {
+        // Both inputs high: the low side switches short the motor.
+        writeInputs(motor, PwmMaxDuty, PwmMaxDuty);
+        return;
+    }
     writePwm(motor, 0);
     // Short brake: both direction inputs asserted.
     if (motor.directionOnExpander) {

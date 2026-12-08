@@ -14,12 +14,32 @@ constexpr int WINDIFY_SRCKIT_BALANCE_MOTOR_COUNT = 2;
 // Motor configuration
 // ---------------------------------------------------------------------------
 
-// Wiring of a single DC motor with an incremental quadrature encoder.
+// Wiring of a single DC motor with an optional speed encoder.
 //
-// The pin values are runtime configuration because the SRC Kit schematic is
-// not part of the source tree. Use WindifySrcKitPins::Unassigned (-1) for any
-// signal that is not wired.
+// Two driver wirings are supported:
+//
+// - Two-input bridge (DRV8871, DRV8833, ...): set in1Pin and in2Pin. Both
+//   inputs carry PWM, so no enable or direction pin is needed. The bridge is
+//   driven in slow decay (drive / brake), which gives a speed that follows
+//   the duty cycle closely at low speed.
+// - PWM + direction (legacy): set pwmPin, and either directionPin or leave it
+//   Unassigned to drive the direction through the MCP23017 expander.
+//
+// Two encoder types are supported:
+//
+// - Quadrature: set encoderAPin and encoderBPin. Every edge of A and B is
+//   counted with its sign.
+// - Single channel (HC-020K, slotted optical disc): set encoderAPin only.
+//   Every rising edge counts one pulse, signed by the direction the motor was
+//   last driven in, and the speed is measured from the time between pulses.
+//
+// Use WindifySrcKitPins::Unassigned (-1) for any signal that is not wired.
 struct WindifySrcKitMotorConfig {
+    // Inputs of a two-input H-bridge such as the DRV8871. When both are set
+    // they take precedence over pwmPin and directionPin.
+    int in1Pin = WindifySrcKitPins::Unassigned;
+    int in2Pin = WindifySrcKitPins::Unassigned;
+
     // ESP32 classic LEDC PWM output driving the H-bridge enable input.
     int pwmPin = WindifySrcKitPins::Unassigned;
     // Direction input of the H-bridge.
@@ -31,15 +51,17 @@ struct WindifySrcKitMotorConfig {
     int directionPin = WindifySrcKitPins::Unassigned;
     // Optional standby input of the H-bridge, -1 when not wired.
     int standbyPin = WindifySrcKitPins::Unassigned;
-    // Quadrature encoder inputs.
+    // Encoder inputs. Leave encoderBPin Unassigned for a single channel
+    // encoder.
     int encoderAPin = WindifySrcKitPins::Unassigned;
     int encoderBPin = WindifySrcKitPins::Unassigned;
 
     // Free running speed of the motor in RPM at full duty. The 25GA370 /
     // JGA25-370 12V gearbox motor is rated at 130 RPM.
     float maxRpm = 130.0f;
-    // Quadrature counts per motor shaft revolution before the gearbox.
-    // The stock encoder produces 11 cycles, each decoded on four edges.
+    // Counts per revolution of the shaft the encoder sits on. The stock
+    // quadrature encoder produces 11 cycles, each decoded on four edges. An
+    // HC-020K with the usual 20 slot disc counts 20.
     float pulsesPerRevolution = 44.0f;
     // Gearbox ratio of the 25GA370 / JGA25-370 (1:30).
     float gearRatio = 30.0f;
@@ -49,6 +71,17 @@ struct WindifySrcKitMotorConfig {
     // motor shaft, so the measured speed has to be scaled down by the gear
     // ratio.
     bool encoderOnOutputShaft = false;
+
+    // Highest duty cycle the driver ever applies, 1..100 percent. A request
+    // of 100 percent maps to this duty. Use it to run low voltage motors from
+    // a higher battery voltage, for example 6 V TT gear motors from a 3S
+    // pack: 6 V / 12.6 V is roughly 50 percent.
+    float maxDutyPercent = 100.0f;
+
+    // Shortest time between two pulses of a single channel encoder, in
+    // microseconds. Shorter pulses are taken as noise from the comparator of
+    // the encoder board and ignored.
+    uint32_t encoderDebounceMicros = 500;
 
     // Reverse the sign of the encoder count so a positive speed always means
     // the same rotation direction as a positive duty cycle.
@@ -67,6 +100,11 @@ struct WindifySrcKitMotorConfig {
 // Motor control
 // ---------------------------------------------------------------------------
 
+// Default wiring of motor port 0 (left) or 1 (right) on the SRC Kit board,
+// taken from Windify_SRCKit_Pins.h. Adjust the encoder and gearbox fields to
+// the motor that is fitted before passing it to windifySrcKitMotorBegin.
+WindifySrcKitMotorConfig windifySrcKitMotorDefaultConfig(int index);
+
 // Configure and start a motor. Returns false when the configuration is
 // unusable (missing pins, or the pins collide with another motor).
 bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config);
@@ -77,6 +115,9 @@ void windifySrcKitMotorSetSpeed(int index, float percent);
 // Apply the configured maximum RPM to the requested duty cycle and drive the
 // motor at the given speed in RPM.
 void windifySrcKitMotorSetRpm(int index, float rpm);
+
+// Duty cycle last applied, -100..100 percent of the request.
+float windifySrcKitMotorSpeed(int index);
 
 // Coast: the motor is released and freewheels.
 void windifySrcKitMotorStop(int index);

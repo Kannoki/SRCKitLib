@@ -18,13 +18,7 @@ const float MaxSpeedRpm = WindifySrcKitMotorConfig{}.maxRpm;
 
 bool beginMotor(int index) {
     if (windifySrcKitMotorReady(index)) return true;
-
-    using namespace WindifySrcKitPins;
-    WindifySrcKitMotorConfig config;
-    config.pwmPin = index == 0 ? MotorLeftPwm : MotorRightPwm;
-    config.encoderAPin = index == 0 ? EncoderLeftA : EncoderRightA;
-    config.encoderBPin = index == 0 ? EncoderLeftB : EncoderRightB;
-    return windifySrcKitMotorBegin(index, config);
+    return windifySrcKitMotorBegin(index, windifySrcKitMotorDefaultConfig(index));
 }
 }  // namespace
 
@@ -37,6 +31,17 @@ bool WindifySrcKitRobot::begin(int leftPort, int rightPort) {
     leftMotor_ = leftPort - 1;
     rightMotor_ = rightPort - 1;
     ready_ = beginMotor(leftMotor_) && beginMotor(rightMotor_);
+    return ready_;
+}
+
+bool WindifySrcKitRobot::begin(const WindifySrcKitMotorConfig &left,
+                               const WindifySrcKitMotorConfig &right) {
+    if (moving_) return false;
+    if (ready_) stop();
+    ready_ = false;
+    leftMotor_ = 0;
+    rightMotor_ = 1;
+    ready_ = windifySrcKitMotorBegin(leftMotor_, left) && windifySrcKitMotorBegin(rightMotor_, right);
     return ready_;
 }
 
@@ -160,7 +165,7 @@ void WindifySrcKitRobot::followLineUntilEnd() {
                 lastControl = now;
                 // Convert the requested turn rate to a wheel RPM difference
                 // using the track width and wheel radius.
-                const float turnRpm = windifySrcKitLineSensorErrorNormalized() *
+                const float turnRpm = windifySrcKitLineSensorPosition() *
                     YawRadiansPerSecondPerError * RpmPerRadianPerSecond * trackWidthMm_ / wheelDiameterMm_;
                 windifySrcKitMotorSetRpm(leftMotor_, fminf(MaxSpeedRpm, fmaxf(minSpeedRpm_, speedRpm_ + turnRpm)));
                 windifySrcKitMotorSetRpm(rightMotor_, fminf(MaxSpeedRpm, fmaxf(minSpeedRpm_, speedRpm_ - turnRpm)));

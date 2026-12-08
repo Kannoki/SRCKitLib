@@ -9,6 +9,8 @@
 #include "Windify_SRCKit_LineSensor.h"
 #include "Windify_SRCKit_Expander.h"
 
+void windifySrcKitRunInputPolls();
+
 int mock_analog_values[16] = {};
 unsigned long g_mock_millis = 0;
 unsigned long g_mock_micros = 0;
@@ -153,6 +155,84 @@ int main() {
     // produces readings that mix channels.
     g_mock_expander_ready = false;
     assert(!windifySrcKitLineSensorBegin(config));
+    g_mock_expander_ready = true;
+
+    // ---------------------------------------------------------------------
+    // Direct wiring: every eye on its own ADC pin, no expander involved.
+    // ---------------------------------------------------------------------
+    g_mock_analog_hook = nullptr;
+    g_mock_expander_ready = false;  // Direct wiring must not touch the bus.
+    WindifySrcKitLineSensorConfig direct;
+    direct.adcPin = -1;
+    const int eyePins[5] = {10, 11, 12, 13, 14};
+    for (int index = 0; index < 5; ++index) direct.eyePins[index] = eyePins[index];
+
+    // Two eyes on the same pin are rejected.
+    WindifySrcKitLineSensorConfig shared = direct;
+    shared.eyePins[4] = 10;
+    assert(!windifySrcKitLineSensorBegin(shared));
+
+    // An eye without a pin is rejected.
+    WindifySrcKitLineSensorConfig missing = direct;
+    missing.eyePins[2] = -1;
+    assert(!windifySrcKitLineSensorBegin(missing));
+
+    assert(windifySrcKitLineSensorBegin(direct));
+    assert(windifySrcKitLineSensorReady());
+    assert(!windifySrcKitLineSensorCalibrated());
+
+    // A module that reads high over black: ground 300, line 3500.
+    auto setEyes = [&](int a, int b, int c, int d, int e) {
+        const int values[5] = {a, b, c, d, e};
+        for (int index = 0; index < 5; ++index) mock_analog_values[eyePins[index]] = values[index];
+        advanceClock(10);
+        windifySrcKitRunInputPolls();
+    };
+
+    // Calibration starts with the centre eye on the line.
+    setEyes(300, 300, 3500, 300, 300);
+    windifySrcKitLineSensorCalibrationBegin();
+    assert(windifySrcKitLineSensorCalibrating());
+    // Too little contrast on the outer eyes: the calibration is refused.
+    assert(!windifySrcKitLineSensorCalibrationEnd());
+    assert(!windifySrcKitLineSensorCalibrated());
+
+    windifySrcKitLineSensorCalibrationBegin();
+    // The sweep moves the line under every eye.
+    setEyes(3500, 300, 300, 300, 300);
+    setEyes(300, 3500, 300, 300, 300);
+    setEyes(300, 300, 300, 3500, 300);
+    setEyes(300, 300, 300, 300, 3500);
+    setEyes(300, 300, 3500, 300, 300);
+    assert(windifySrcKitLineSensorCalibrationEnd());
+    assert(windifySrcKitLineSensorCalibrated());
+    assert(windifySrcKitLineSensorInverted());
+    assert(windifySrcKitLineSensorCalibrationMin(0) == 300);
+    assert(windifySrcKitLineSensorCalibrationMax(0) == 3500);
+    assert(windifySrcKitLineSensorEyeThreshold(4) == 1900);
+
+    // The polarity is applied to the digital view.
+    setEyes(300, 300, 3500, 300, 300);
+    assert(windifySrcKitLineSensorMask() == 0b00100);
+    assert(windifySrcKitLineSensorPosition() == 0.0f);
+
+    // A line halfway between the centre and the right eye sits at +0.5.
+    setEyes(300, 300, 3500, 3500, 300);
+    assert(windifySrcKitLineSensorPosition() == 0.5f);
+
+    // A line mostly under the right eye leans towards +1.
+    setEyes(300, 300, 1100, 3500, 300);
+    const float leaning = windifySrcKitLineSensorPosition();
+    assert(leaning > 0.5f && leaning < 1.0f);
+
+    // Lost line: the last position is kept.
+    setEyes(300, 300, 300, 300, 300);
+    assert(windifySrcKitLineSensorLineLost());
+    assert(windifySrcKitLineSensorPosition() == leaning);
+
+    // A manual threshold drops the calibration.
+    windifySrcKitLineSensorSetThreshold(2000);
+    assert(!windifySrcKitLineSensorCalibrated());
     g_mock_expander_ready = true;
 
     printf("ok: SRC Kit line sensor host test passed\n");

@@ -23,24 +23,35 @@ constexpr float WINDIFY_SRCKIT_LINE_SENSOR_EYE_WEIGHTS[WINDIFY_SRCKIT_LINE_SENSO
 
 // Wiring and behaviour of the line sensor.
 //
-// The SRC Kit reads the five eyes in analog mode only. Every eye sits behind
-// a CD74HC4051 8:1 analog multiplexer, and only the common output of the
-// mux reaches the ESP32, on an ADC1 pin. The three select lines of the mux
-// are driven by the MCP23017 expander on the I2C bus, so a scan cycle is:
+// The five eyes are read in analog mode, in one of two wirings:
 //
-//   select the channel, wait for the mux to settle, read the ADC, move on.
+// - Direct (default): every eye has its own ADC1 pin, listed in eyePins from
+//   the outer left eye to the outer right eye. This is how a stand-alone
+//   5-channel TCRT5000 module wires its A1..A5 outputs to the ESP32.
+// - Mux (legacy): every eye sits behind a CD74HC4051 8:1 analog multiplexer
+//   whose common output reaches one ADC1 pin, and the MCP23017 expander
+//   drives the select lines. A scan cycle selects the channel, waits for the
+//   mux to settle and reads the ADC. Pick this wiring by assigning adcPin.
 //
-// There is no digital mode: the board of the SRC Kit has no per-eye digital
-// output, so a digital mode would never see a line.
+// Only ADC1 pins (GPIO32..39) may be used: ADC2 is blocked while Wi-Fi or
+// Bluetooth is running.
 struct WindifySrcKitLineSensorConfig {
-    // ADC1 pin that carries the common output of the mux.
+    // ADC1 pin that carries the common output of the mux. Leave it at
+    // Unassigned to read every eye from its own pin.
     int adcPin = WindifySrcKitPins::LineSensorMuxCommon;
 
-    // Number of channels of the mux that carry an eye. The SRC Kit uses five
-    // of the eight channels of the CD74HC4051.
+    // ADC1 pin of every eye in direct wiring, outer left first.
+    int eyePins[WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT] = {
+        WindifySrcKitPins::LineSensorEye1, WindifySrcKitPins::LineSensorEye2,
+        WindifySrcKitPins::LineSensorEye3, WindifySrcKitPins::LineSensorEye4,
+        WindifySrcKitPins::LineSensorEye5};
+
+    // Number of eyes that are read. In mux wiring this is the number of
+    // channels of the CD74HC4051 that carry an eye.
     int channelCount = WINDIFY_SRCKIT_LINE_SENSOR_EYE_COUNT;
 
     // Time the mux needs to settle after a channel change, in microseconds.
+    // Unused in direct wiring.
     // The bench fills in the measured value; the default is the value the
     // datasheet of the CD74HC4051 suggests.
     uint32_t settleMicros = 60;
@@ -54,7 +65,9 @@ struct WindifySrcKitLineSensorConfig {
     // of the datasheet.
     float calibrationDistanceMm = 2.5f;
 
-    // Set to true when the eye reads high while it sees the line.
+    // Set to true when the eye reads high while it sees the line. Most
+    // stand-alone TCRT5000 modules read high over black. A calibration
+    // detects the polarity by itself and overrides this value.
     bool inverted = false;
 
     // Sampling period of the eye scan, in milliseconds.
@@ -63,9 +76,9 @@ struct WindifySrcKitLineSensorConfig {
 
 // Prepare the line sensor.
 //
-// Returns false when the wiring is unusable: the mux common is not assigned,
-// the channel count is out of range, or the calibration distance is outside
-// the range of the TCRT5000.
+// Returns false when the wiring is unusable: no eye pin (direct) or mux
+// common (mux) is assigned, the channel count is out of range, or the
+// calibration distance is outside the range of the TCRT5000.
 bool windifySrcKitLineSensorBegin(const WindifySrcKitLineSensorConfig &config);
 
 // Prepare the line sensor with the default wiring of the SRC Kit schematic
@@ -88,12 +101,57 @@ bool windifySrcKitLineSensorSetCalibrationDistance(float distanceMm);
 // Calibration distance currently in use, in millimetres.
 float windifySrcKitLineSensorCalibrationDistance();
 
-// Detection threshold, in ADC counts. A reading below the threshold means the
-// eye sees the line.
+// Detection threshold of the outer left eye, in ADC counts. A reading below
+// the threshold means the eye sees the line (above, when inverted).
 int windifySrcKitLineSensorThreshold();
 
-// Override the detection threshold with a measured value.
+// Detection threshold of one eye, in ADC counts, or 0 for a bad index.
+int windifySrcKitLineSensorEyeThreshold(int index);
+
+// Override the detection threshold of every eye with a measured value. This
+// drops a previous calibration.
 void windifySrcKitLineSensorSetThreshold(int counts);
+
+// ---------------------------------------------------------------------------
+// Calibration
+// ---------------------------------------------------------------------------
+//
+// The TCRT5000 eyes differ from each other and from the distance model, so a
+// calibration over the real track gives far better thresholds:
+//
+//   1. Place the robot with the centre eye over the line and the outer eyes
+//      over the ground.
+//   2. Call windifySrcKitLineSensorCalibrationBegin().
+//   3. Sweep every eye across the line and the ground for a second or two,
+//      for example by spinning the robot in place, while the SRC Kit tick
+//      keeps running (windifySrcKitDelay or windifySrcKitTick).
+//   4. Call windifySrcKitLineSensorCalibrationEnd().
+//
+// Every eye then gets its own threshold halfway between the darkest and the
+// brightest reading it saw, and the polarity is taken from the reading of the
+// centre eye at step 2.
+
+// Start a calibration: clear the minimum and maximum of every eye and record
+// the polarity reference from the centre eye.
+void windifySrcKitLineSensorCalibrationBegin();
+
+// Finish the calibration. Returns false, and keeps the previous thresholds,
+// when an eye saw less contrast than minContrastCounts between the line and
+// the ground.
+bool windifySrcKitLineSensorCalibrationEnd(int minContrastCounts = 300);
+
+// True when a calibration finished successfully since the last begin.
+bool windifySrcKitLineSensorCalibrated();
+
+// True while a calibration is running.
+bool windifySrcKitLineSensorCalibrating();
+
+// Lowest and highest reading of an eye seen by the last calibration.
+int windifySrcKitLineSensorCalibrationMin(int index);
+int windifySrcKitLineSensorCalibrationMax(int index);
+
+// True when the line reads high, after calibration or from the config.
+bool windifySrcKitLineSensorInverted();
 
 // State of a single eye: true when the eye sees the line.
 bool windifySrcKitLineSensorReadEye(int index);
@@ -120,6 +178,15 @@ float windifySrcKitLineSensorError();
 // PID error of the line sensor, normalised by the number of eyes that see the
 // line, so the result always stays inside -2 .. 2.
 float windifySrcKitLineSensorErrorNormalized();
+
+// Analog position of the line, -2 (outer left eye) .. 2 (outer right eye).
+//
+// After a calibration every eye is turned into a darkness of 0 (ground) .. 1
+// (line) and the position is the weighted average of the darkness, so it
+// moves smoothly between the eyes instead of in steps. Without calibration it
+// falls back to windifySrcKitLineSensorErrorNormalized(). While the line is
+// lost the last position is kept.
+float windifySrcKitLineSensorPosition();
 
 // True when no eye sees the line. The last error is kept while the line is
 // lost so a PID controller keeps driving in the last known direction.
