@@ -36,8 +36,9 @@ struct MotorState {
     // Encoder decoding state.
     bool encoderReady = false;
     uint8_t lastAB = 0;
-    long count = 0;
-    long lastSampleCount = 0;
+    volatile uint32_t rawCount = 0;
+    uint32_t countOffset = 0;
+    uint32_t lastSampleCount = 0;
     float rpm = 0.0f;
 };
 
@@ -62,16 +63,12 @@ BalanceState balance;
 
 // Attach a PWM output. Arduino ESP32 core 3.x exposes ledcAttach, older
 // cores need ledcSetup plus ledcAttachPin.
-bool attachPwm(uint8_t &channel, int pin) {
+bool attachPwm(uint8_t channel, int pin) {
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
-    channel = static_cast<uint8_t>(ledcAttach(pin, PwmFrequency, PwmResolution));
-    return true;
+    static_cast<void>(channel);
+    return ledcAttach(pin, PwmFrequency, PwmResolution);
 #else
-    // ledcSetup returns the channel it assigned, which is not necessarily the
-    // requested one. Channel 0 is a valid channel, so the result cannot be
-    // compared against zero to detect a failure.
-    const uint8_t assigned = ledcSetup(channel, PwmFrequency, PwmResolution);
-    channel = assigned;
+    if (ledcSetup(channel, PwmFrequency, PwmResolution) == 0) return false;
     ledcAttachPin(pin, channel);
     return true;
 #endif
@@ -79,7 +76,11 @@ bool attachPwm(uint8_t &channel, int pin) {
 
 void writePwm(const MotorState &motor, uint32_t duty) {
     if (!motor.pwmAttached) return;
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    ledcWrite(motor.config.pwmPin, duty);
+#else
     ledcWrite(motor.pwmChannel, duty);
+#endif
 }
 
 void setStandby(MotorState &motor, bool enable) {
@@ -92,64 +93,41 @@ void setStandby(MotorState &motor, bool enable) {
 // Encoder helpers
 // ---------------------------------------------------------------------------
 
-// Decode the quadrature transition table. Returns -1, 0 or 1 for the number
-// of counts the transition represents.
-int decodeQuadrature(uint8_t previous, uint8_t current) {
-    // Bit 1 is channel A, bit 0 is channel B.
-    static const int8_t table[16] = {
-        0, -1, 1, 0,
-        1, 0, 0, -1,
-        -1, 0, 0, 1,
-        0, 1, -1, 0,
-    };
-    return table[(previous << 2) | current];
+// Previous and current A/B states select one signed count per edge.
+DRAM_ATTR const int8_t QuadratureDelta[16] = {
+    0, -1, 1, 0,
+    1, 0, 0, -1,
+    -1, 0, 0, 1,
+    0, 1, -1, 0,
+};
+
+void ARDUINO_ISR_ATTR captureEncoderEdge(void *arg) {
+    auto &motor = *static_cast<MotorState *>(arg);
+    const uint8_t state = static_cast<uint8_t>((digitalRead(motor.config.encoderAPin) << 1) |
+                                               digitalRead(motor.config.encoderBPin));
+    motor.rawCount = motor.rawCount + QuadratureDelta[(motor.lastAB << 2) | state];
+    motor.lastAB = state;
+}
+
+float countsPerWheelRevolution(const WindifySrcKitMotorConfig &config) {
+    return config.pulsesPerRevolution * (config.encoderOnOutputShaft ? 1.0f : config.gearRatio);
 }
 
 void sampleEncoders() {
     const unsigned long now = millis();
-    if (now - lastEncoderSampleMs < EncoderSampleInterval) {
-        // Still update the transition state every tick so no pulse is missed
-        // between the speed windows.
-        for (int index = 0; index < WINDIFY_SRCKIT_MOTOR_COUNT; ++index) {
-            MotorState &motor = motors[index];
-            if (!motor.encoderReady) continue;
-            const uint8_t state = static_cast<uint8_t>((digitalRead(motor.config.encoderAPin) << 1) |
-                                                       (digitalRead(motor.config.encoderBPin) << 0));
-            const int delta = decodeQuadrature(motor.lastAB, state);
-            if (delta != 0) motor.count += delta;
-            motor.lastAB = state;
-        }
-        return;
-    }
-
+    if (now - lastEncoderSampleMs < EncoderSampleInterval) return;
     const unsigned long elapsed = now - lastEncoderSampleMs;
     lastEncoderSampleMs = now;
 
-    for (int index = 0; index < WINDIFY_SRCKIT_MOTOR_COUNT; ++index) {
-        MotorState &motor = motors[index];
+    for (auto &motor : motors) {
         if (!motor.encoderReady) continue;
-
-        const uint8_t state = static_cast<uint8_t>((digitalRead(motor.config.encoderAPin) << 1) |
-                                                   (digitalRead(motor.config.encoderBPin) << 0));
-        const int delta = decodeQuadrature(motor.lastAB, state);
-        if (delta != 0) motor.count += delta;
-        motor.lastAB = state;
-
-        const long counted = motor.count - motor.lastSampleCount;
-        motor.lastSampleCount = motor.count;
-
-        const float seconds = elapsed / 1000.0f;
-        if (seconds <= 0.0f) continue;
-        // The encoder sits on the motor shaft, so the counts are scaled down by
-        // the gearbox ratio to get the speed of the output shaft. That is the
-        // shaft the 130 RPM rating refers to.
-        float revolutions = counted / motor.config.pulsesPerRevolution;
-        if (!motor.config.encoderOnOutputShaft) {
-            revolutions /= motor.config.gearRatio;
-        }
-        float measured = revolutions * 60.0f / seconds;
-        if (motor.config.invertEncoder) measured = -measured;
-        motor.rpm = measured;
+        const uint32_t count = motor.rawCount;
+        const int32_t counted = static_cast<int32_t>(count - motor.lastSampleCount);
+        motor.lastSampleCount = count;
+        const float countsPerTurn = countsPerWheelRevolution(motor.config);
+        if (countsPerTurn <= 0.0f) continue;
+        const float measured = (counted / countsPerTurn) * 60000.0f / elapsed;
+        motor.rpm = motor.config.invertEncoder ? -measured : measured;
     }
 }
 
@@ -168,6 +146,7 @@ void registerPollOnce() {
 bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) {
     if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return false;
     if (config.pwmPin == Unassigned) return false;
+    if (config.encoderAPin != Unassigned && config.encoderAPin == config.encoderBPin) return false;
 
     MotorState &motor = motors[index];
 
@@ -185,28 +164,39 @@ bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) 
     for (int other = 0; other < WINDIFY_SRCKIT_MOTOR_COUNT; ++other) {
         if (other == index) continue;
         if (!motors[other].ready) continue;
-        const WindifySrcKitMotorConfig &used = motors[other].config;
-        if (config.pwmPin == used.pwmPin || config.directionPin == used.directionPin ||
-            config.standbyPin == used.standbyPin) {
+        const MotorState &used = motors[other];
+        if (config.pwmPin == used.config.pwmPin ||
+            (!directionOnExpander && config.directionPin == used.config.directionPin) ||
+            (directionOnExpander && used.directionOnExpander && expanderMotorIndex == used.expanderMotorIndex) ||
+            (config.standbyPin != Unassigned && config.standbyPin == used.config.standbyPin)) {
             return false;
         }
-        if (config.encoderAPin == used.encoderAPin || config.encoderBPin == used.encoderBPin) {
-            return false;
+        const int usedEncoderPins[] = {used.config.encoderAPin, used.config.encoderBPin};
+        for (const int pin : usedEncoderPins) {
+            if (pin != Unassigned && (config.encoderAPin == pin || config.encoderBPin == pin)) return false;
         }
     }
 
+    // Check I2C before attaching PWM so a failed init can be retried.
+    if (directionOnExpander &&
+        (!windifySrcKitExpanderBegin() || !windifySrcKitExpanderSetMotorDirection(expanderMotorIndex, true))) {
+        return false;
+    }
+
+    const uint8_t pwmChannel = static_cast<uint8_t>(index);
+    if (!attachPwm(pwmChannel, config.pwmPin)) return false;
+    if (motor.encoderReady) {
+        detachInterrupt(motor.config.encoderAPin);
+        detachInterrupt(motor.config.encoderBPin);
+        motor.encoderReady = false;
+    }
     motor.config = config;
-    motor.pwmChannel = static_cast<uint8_t>(index);
-    motor.pwmAttached = attachPwm(motor.pwmChannel, config.pwmPin);
+    motor.pwmChannel = pwmChannel;
+    motor.pwmAttached = true;
     motor.directionOnExpander = directionOnExpander;
     motor.expanderMotorIndex = expanderMotorIndex;
 
-    if (directionOnExpander) {
-        // The expander has to answer before the motor can run, and it comes up
-        // in its safe state, so the drivers stay off until the first command.
-        if (!windifySrcKitExpanderBegin()) return false;
-        windifySrcKitExpanderSetMotorDirection(expanderMotorIndex, true);
-    } else {
+    if (!directionOnExpander) {
         pinMode(config.directionPin, OUTPUT);
         digitalWrite(config.directionPin, LOW);
     }
@@ -221,8 +211,11 @@ bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) 
         const uint8_t state = static_cast<uint8_t>((digitalRead(config.encoderAPin) << 1) |
                                                    (digitalRead(config.encoderBPin) << 0));
         motor.lastAB = state;
+        motor.rawCount = 0;
+        motor.countOffset = 0;
         motor.lastSampleCount = 0;
-        motor.count = 0;
+        attachInterruptArg(config.encoderAPin, captureEncoderEdge, &motor, CHANGE);
+        attachInterruptArg(config.encoderBPin, captureEncoderEdge, &motor, CHANGE);
         motor.encoderReady = true;
         registerPollOnce();
     }
@@ -273,9 +266,10 @@ void windifySrcKitMotorBrake(int index) {
     if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return;
     MotorState &motor = motors[index];
     if (!motor.ready) return;
+    writePwm(motor, 0);
     // Short brake: both direction inputs asserted.
     if (motor.directionOnExpander) {
-        windifySrcKitExpanderSetMotorBrake(motor.expanderMotorIndex);
+        if (!windifySrcKitExpanderSetMotorBrake(motor.expanderMotorIndex)) return;
     } else {
         digitalWrite(motor.config.directionPin, HIGH);
     }
@@ -284,7 +278,13 @@ void windifySrcKitMotorBrake(int index) {
 
 long windifySrcKitMotorCount(int index) {
     if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return 0;
-    return motors[index].count;
+    const MotorState &motor = motors[index];
+    return static_cast<int32_t>(motor.rawCount - motor.countOffset);
+}
+
+float windifySrcKitMotorCountsPerWheelRevolution(int index) {
+    if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT || !motors[index].encoderReady) return 0.0f;
+    return countsPerWheelRevolution(motors[index].config);
 }
 
 float windifySrcKitMotorRpm(int index) {
@@ -295,8 +295,8 @@ float windifySrcKitMotorRpm(int index) {
 void windifySrcKitMotorResetCount(int index) {
     if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return;
     MotorState &motor = motors[index];
-    motor.count = 0;
-    motor.lastSampleCount = 0;
+    motor.countOffset = motor.rawCount;
+    motor.lastSampleCount = motor.countOffset;
     motor.rpm = 0.0f;
 }
 

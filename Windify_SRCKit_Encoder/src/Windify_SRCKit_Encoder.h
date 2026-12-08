@@ -38,8 +38,9 @@ struct WindifySrcKitMotorConfig {
     // Free running speed of the motor in RPM at full duty. The 25GA370 /
     // JGA25-370 12V gearbox motor is rated at 130 RPM.
     float maxRpm = 130.0f;
-    // Encoder pulses per motor shaft revolution (before the gearbox).
-    float pulsesPerRevolution = 11.0f;
+    // Quadrature counts per motor shaft revolution before the gearbox.
+    // The stock encoder produces 11 cycles, each decoded on four edges.
+    float pulsesPerRevolution = 44.0f;
     // Gearbox ratio of the 25GA370 / JGA25-370 (1:30).
     float gearRatio = 30.0f;
 
@@ -85,6 +86,9 @@ void windifySrcKitMotorBrake(int index);
 
 // Signed encoder count since the last reset.
 long windifySrcKitMotorCount(int index);
+
+// Decoded counts per revolution of the wheel, or 0 if no encoder is ready.
+float windifySrcKitMotorCountsPerWheelRevolution(int index);
 
 // Measured speed in RPM, averaged over the last sampling window.
 float windifySrcKitMotorRpm(int index);
