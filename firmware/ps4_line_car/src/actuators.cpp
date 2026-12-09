@@ -1,0 +1,170 @@
+#include "actuators.h"
+
+#include <Arduino.h>
+#include <Windify_SRCKit_ServoPwm.h>
+
+#include "config.h"
+
+namespace actuators {
+namespace {
+
+// WindifySrcKitServoPwm is used directly instead of WindifySrcKitServo180:
+// Servo180::begin always starts at 1500 us, which would half-pull the gun
+// trigger at boot. ServoPwm::begin takes the boot pulse.
+struct Servo {
+    WindifySrcKitServoPwm pwm;
+    const cfg::ServoSettings *settings = nullptr;
+    WindifySrcKitServoPort port = WindifySrcKitServoPort::S1;
+    float currentUs = 1500.0f;
+    float targetUs = 1500.0f;
+    // Continuous motion in us/s (stick or D-pad held); 0 when idle.
+    float rateUsPerS = 0.0f;
+    bool ready = false;
+};
+
+Servo servos[Count];
+
+enum class GunPhase : uint8_t { Rest, Firing };
+GunPhase gunPhase = GunPhase::Rest;
+uint32_t gunFiredMs = 0;
+bool gunEverFired = false;
+
+float clampTo(const cfg::ServoSettings &s, float us) {
+    if (us < s.minUs) return s.minUs;
+    if (us > s.maxUs) return s.maxUs;
+    return us;
+}
+
+void setTarget(ServoId id, float us) {
+    Servo &servo = servos[id];
+    servo.rateUsPerS = 0.0f;
+    servo.targetUs = clampTo(*servo.settings, us);
+}
+
+void configure(ServoId id, WindifySrcKitServoPort port, const cfg::ServoSettings &settings) {
+    Servo &servo = servos[id];
+    servo.settings = &settings;
+    servo.port = port;
+    servo.currentUs = servo.targetUs = clampTo(settings, settings.homeUs);
+}
+
+}  // namespace
+
+bool begin() {
+    configure(Gun, WindifySrcKitServoPort::S1, cfg::GUN);
+    configure(ClawLift, WindifySrcKitServoPort::S2, cfg::CLAW_LIFT);
+    configure(Claw, WindifySrcKitServoPort::S3, cfg::CLAW);
+    configure(Holder, WindifySrcKitServoPort::S4, cfg::HOLDER);
+
+    bool ok = true;
+    for (int id = 0; id < Count; ++id) {
+        Servo &servo = servos[id];
+        if (id == Holder && !cfg::HOLDER_ENABLED) continue;  // Pin stays untouched.
+        servo.ready = servo.pwm.begin(servo.port, servo.currentUs);
+        ok = ok && servo.ready;
+    }
+    return ok;
+}
+
+void update(uint32_t nowMs, float dtSeconds) {
+    if (gunPhase == GunPhase::Firing && nowMs - gunFiredMs >= cfg::GUN_FIRE_HOLD_MS) {
+        gunPhase = GunPhase::Rest;
+        setTarget(Gun, cfg::GUN_REST_US);
+    }
+
+    for (Servo &servo : servos) {
+        if (!servo.ready) continue;
+        const cfg::ServoSettings &s = *servo.settings;
+        if (servo.rateUsPerS != 0.0f) {
+            servo.targetUs = clampTo(s, servo.currentUs + servo.rateUsPerS * dtSeconds);
+        }
+        float next = servo.targetUs;
+        if (s.rateUsPerS > 0.0f) {
+            const float step = s.rateUsPerS * dtSeconds;
+            const float delta = servo.targetUs - servo.currentUs;
+            if (delta > step) next = servo.currentUs + step;
+            else if (delta < -step) next = servo.currentUs - step;
+        }
+        if (next != servo.currentUs) {
+            servo.currentUs = next;
+            servo.pwm.writeMicroseconds(next);
+        }
+    }
+}
+
+bool gunBusy(uint32_t nowMs) {
+    return gunEverFired && nowMs - gunFiredMs < cfg::GUN_COOLDOWN_MS;
+}
+
+bool fire(uint32_t nowMs) {
+    if (!servos[Gun].ready || gunBusy(nowMs)) return false;
+    gunPhase = GunPhase::Firing;
+    gunFiredMs = nowMs;
+    gunEverFired = true;
+    setTarget(Gun, cfg::GUN_FIRE_US);
+    return true;
+}
+
+void safeGun() {
+    gunPhase = GunPhase::Rest;
+    setTarget(Gun, cfg::GUN_REST_US);
+}
+
+void setClawLiftRate(float rate) {
+    if (cfg::CLAW_LIFT_INVERT) rate = -rate;
+    Servo &servo = servos[ClawLift];
+    if (rate == 0.0f) {
+        // Stop where the lift is now instead of finishing the slew.
+        if (servo.rateUsPerS != 0.0f) {
+            servo.rateUsPerS = 0.0f;
+            servo.targetUs = servo.currentUs;
+        }
+        return;
+    }
+    servo.rateUsPerS = rate * cfg::CLAW_LIFT.rateUsPerS;
+}
+
+void nudgeClaw(float rate) {
+    Servo &servo = servos[Claw];
+    // Opening moves the pulse towards CLAW_OPEN_US.
+    const float openSign = cfg::CLAW_OPEN_US < cfg::CLAW_CLOSED_US ? -1.0f : 1.0f;
+    if (rate == 0.0f) {
+        if (servo.rateUsPerS != 0.0f) {
+            servo.rateUsPerS = 0.0f;
+            servo.targetUs = servo.currentUs;
+        }
+        return;
+    }
+    servo.rateUsPerS = rate * openSign * cfg::CLAW_NUDGE_US_PER_S;
+}
+
+void toggleClaw() {
+    const Servo &servo = servos[Claw];
+    // Whichever end the claw is closer to, go to the other one.
+    const float toOpen = fabsf(servo.targetUs - cfg::CLAW_OPEN_US);
+    const float toClosed = fabsf(servo.targetUs - cfg::CLAW_CLOSED_US);
+    setTarget(Claw, toOpen <= toClosed ? cfg::CLAW_CLOSED_US : cfg::CLAW_OPEN_US);
+}
+
+void holderUp() { setTarget(Holder, cfg::HOLDER_DUMP_US); }
+void holderDown() { setTarget(Holder, cfg::HOLDER_LOAD_US); }
+
+void home() {
+    safeGun();
+    setTarget(ClawLift, cfg::CLAW_LIFT.homeUs);
+    setTarget(Claw, cfg::CLAW.homeUs);
+    setTarget(Holder, cfg::HOLDER.homeUs);
+}
+
+bool setPulse(ServoId id, float pulseUs) {
+    if (id >= Count || !servos[id].ready) return false;
+    if (id == Gun) gunPhase = GunPhase::Rest;
+    setTarget(id, pulseUs);
+    return true;
+}
+
+float pulse(ServoId id) {
+    return id < Count ? servos[id].currentUs : 0.0f;
+}
+
+}  // namespace actuators
