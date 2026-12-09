@@ -5,10 +5,8 @@ void (*tasks[4])() = {};
 bool running[4] = {};
 unsigned int taskCount = 0;
 void (*inputPoll)() = nullptr;
-// Additional polls registered by other SRC Kit libraries (for example the
-// encoder, which needs to sample quadrature signals while the controller
-// library already owns the primary slot).
-void (*additionalPolls[4])() = {};
+// Encoder, controller, distance sensor, line sensor and servo timers.
+void (*additionalPolls[5])() = {};
 unsigned int additionalPollCount = 0;
 }
 

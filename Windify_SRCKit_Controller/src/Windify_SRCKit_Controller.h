@@ -28,6 +28,9 @@ struct WindifySrcKitControllerState {
 // in the same boot.
 bool windifySrcKitControllerBegin();
 
+// True after the Bluetooth task has received a valid input report.
+bool windifySrcKitControllerConnected();
+
 // Number of steps the analog sticks take to reach their target. A higher
 // number makes the stick slower.
 void windifySrcKitControllerSetAccelerationSteps(int steps);

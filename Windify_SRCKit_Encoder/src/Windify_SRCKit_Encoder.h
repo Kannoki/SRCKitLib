@@ -20,14 +20,12 @@ constexpr int WINDIFY_SRCKIT_BALANCE_MOTOR_COUNT = 2;
 // not part of the source tree. Use WindifySrcKitPins::Unassigned (-1) for any
 // signal that is not wired.
 struct WindifySrcKitMotorConfig {
-    // ESP32 classic LEDC PWM output driving the H-bridge enable input.
+    // ESP32 classic LEDC output: IN1 on a two-input bridge, enable on a legacy driver.
     int pwmPin = WindifySrcKitPins::Unassigned;
     // Direction input of the H-bridge.
     //
-    // The SRC Kit has no GPIO left for the direction inputs, so they sit on
-    // the MCP23017 expander. Leave this at Unassigned to let the library
-    // drive the direction through the expander, which is what the board of
-    // the SRC Kit does.
+    // Used only by legacy PWM + direction drivers. Leave unassigned for a
+    // two-input bridge, or to drive legacy direction through the MCP23017.
     int directionPin = WindifySrcKitPins::Unassigned;
     // Optional standby input of the H-bridge, -1 when not wired.
     int standbyPin = WindifySrcKitPins::Unassigned;
@@ -57,10 +55,12 @@ struct WindifySrcKitMotorConfig {
     // Index of the motor on the I2C expander, -1 to 2, that carries the
     // direction inputs of this motor.
     //
-    // The SRC Kit has no GPIO left for the direction inputs, so they sit on
-    // the MCP23017 expander. The default of -1 picks the motor index, so
-    // motor 0 uses the left driver and motor 1 the right one.
+    // Used by legacy expander drivers. The default of -1 picks the motor
+    // index. A two-input bridge does not use the expander.
     int expanderMotorIndex = -1;
+    // Second PWM input for a two-input bridge such as the fitted DRV8871.
+    // Appended to preserve the order of legacy aggregate initializers.
+    int reversePwmPin = WindifySrcKitPins::Unassigned;
 };
 
 // ---------------------------------------------------------------------------
@@ -70,6 +70,10 @@ struct WindifySrcKitMotorConfig {
 // Configure and start a motor. Returns false when the configuration is
 // unusable (missing pins, or the pins collide with another motor).
 bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config);
+
+// Calibrate an initialized motor. Pulses are decoded quadrature counts at the
+// motor shaft. Existing encoder counts are retained.
+void windifySrcKitMotorSetEncoder(int index, float maxRpm, float pulsesPerRevolution, float gearRatio);
 
 // Drive the motor at the given duty cycle, -100..100 percent.
 void windifySrcKitMotorSetSpeed(int index, float percent);
@@ -98,6 +102,20 @@ void windifySrcKitMotorResetCount(int index);
 
 // True when the motor has been configured successfully.
 bool windifySrcKitMotorReady(int index);
+
+// Start the onboard motor and encoder at M1 (0) or M2 (1).
+inline bool windifySrcKitMotorBeginOnBoard(int index) {
+    if (index != 0 && index != 1) return false;
+    if (windifySrcKitMotorReady(index)) return true;
+
+    using namespace WindifySrcKitPins;
+    WindifySrcKitMotorConfig config;
+    config.pwmPin = index == 0 ? MotorLeftIn1 : MotorRightIn1;
+    config.reversePwmPin = index == 0 ? MotorLeftIn2 : MotorRightIn2;
+    config.encoderAPin = index == 0 ? EncoderLeftA : EncoderRightA;
+    config.encoderBPin = index == 0 ? EncoderLeftB : EncoderRightB;
+    return windifySrcKitMotorBegin(index, config);
+}
 
 // ---------------------------------------------------------------------------
 // Balance controller

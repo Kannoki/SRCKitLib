@@ -1,5 +1,6 @@
 #include "Windify_SRCKit_Controller.h"
 
+#include <atomic>
 #include <Arduino.h>
 #include <esp_bt.h>
 #include <esp_bt_main.h>
@@ -27,6 +28,7 @@ int accelerationSteps = 1;
 
 WindifySrcKitControllerState state = {false, 0, 0, StickCentre, StickCentre,
                                       StickCentre, StickCentre};
+std::atomic<bool> receivedReport{false};
 
 // The smoothed stick values, 0..255.
 int axes[4] = {StickCentre, StickCentre, StickCentre, StickCentre};
@@ -88,6 +90,7 @@ void updateAxes(uint8_t leftX, uint8_t leftY, uint8_t rightX, uint8_t rightY) {
  * Forget everything the controller reported, so a reconnect starts clean.
  */
 void resetController() {
+    receivedReport.store(false);
     state.connected = false;
     state.buttons = 0;
     state.pressed = 0;
@@ -137,7 +140,6 @@ void handleReport(const uint8_t *data, size_t size) {
     const uint16_t pressed =
         state.connected ? static_cast<uint16_t>(report.buttons & ~state.buttons) : 0;
 
-    state.connected = true;
     state.buttons = report.buttons;
     state.pressed = pressed;
 
@@ -146,6 +148,8 @@ void handleReport(const uint8_t *data, size_t size) {
     if (!automaticMode) {
         pendingButtons = static_cast<uint16_t>(pendingButtons | pressed);
     }
+    state.connected = true;
+    receivedReport.store(true);
 }
 
 /**
@@ -305,6 +309,10 @@ bool windifySrcKitControllerBegin() {
     // task.
     windifySrcKitAddInputPoll(pollController);
     return true;
+}
+
+bool windifySrcKitControllerConnected() {
+    return receivedReport.load();
 }
 
 void windifySrcKitControllerSetAccelerationSteps(int steps) {

@@ -10,7 +10,7 @@ int axisValue = 0;
 }  // namespace
 
 bool windifySrcKitControllerBegin() { return initSucceeds; }
-const WindifySrcKitControllerState &windifySrcKitControllerState() { return state; }
+bool windifySrcKitControllerConnected() { return state.connected; }
 bool windifySrcKitControllerHeld(uint16_t button) { return (state.buttons & button) != 0; }
 int windifySrcKitControllerAxis(bool right, bool vertical, int sign) {
     assert(right && vertical && sign == -1);
@@ -24,13 +24,13 @@ void windifySrcKitDelay(unsigned long duration) {
 
 int main() {
     initSucceeds = false;
-    assert(!windifySrcKitDualShock4WaitForConnection());
+    assert(!windifySrcKitDualShock4Begin());
     assert(ticks == 0);
 
     initSucceeds = true;
-    assert(windifySrcKitDualShock4WaitForConnection());
+    assert(windifySrcKitDualShock4Begin());
     assert(ticks == 5 && windifySrcKitDualShock4Connected());
-    assert(windifySrcKitDualShock4WaitForConnection());
+    assert(windifySrcKitDualShock4Begin());
     assert(ticks == 5);
 
     state.buttons = 0x4000;

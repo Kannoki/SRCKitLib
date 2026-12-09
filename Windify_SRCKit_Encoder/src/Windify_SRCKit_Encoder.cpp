@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <Windify_SRCKit_Expander.h>
+#include <math.h>
 
 namespace {
 
@@ -26,6 +27,7 @@ struct MotorState {
     // LEDC channel used for the PWM output.
     uint8_t pwmChannel = 0;
     bool pwmAttached = false;
+    bool reversePwmAttached = false;
 
     // True when the direction of the motor is driven through the I2C
     // expander instead of a GPIO.
@@ -80,6 +82,15 @@ void writePwm(const MotorState &motor, uint32_t duty) {
     ledcWrite(motor.config.pwmPin, duty);
 #else
     ledcWrite(motor.pwmChannel, duty);
+#endif
+}
+
+void writeReversePwm(const MotorState &motor, uint32_t duty) {
+    if (!motor.reversePwmAttached) return;
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    ledcWrite(motor.config.reversePwmPin, duty);
+#else
+    ledcWrite(motor.pwmChannel + 8, duty);
 #endif
 }
 
@@ -146,13 +157,22 @@ void registerPollOnce() {
 bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) {
     if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return false;
     if (config.pwmPin == Unassigned) return false;
-    if (config.encoderAPin != Unassigned && config.encoderAPin == config.encoderBPin) return false;
+    const bool twoInputBridge = config.reversePwmPin != Unassigned;
+    if (twoInputBridge && config.directionPin != Unassigned) return false;
+    const int pins[] = {config.pwmPin, config.reversePwmPin, config.directionPin,
+                        config.standbyPin, config.encoderAPin, config.encoderBPin};
+    for (unsigned int i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i) {
+        if (pins[i] == Unassigned) continue;
+        for (unsigned int j = i + 1; j < sizeof(pins) / sizeof(pins[0]); ++j) {
+            if (pins[i] == pins[j]) return false;
+        }
+    }
 
     MotorState &motor = motors[index];
 
     // The direction inputs of the SRC Kit sit on the I2C expander, so a motor
     // either names a direction GPIO or an index on the expander.
-    const bool directionOnExpander = config.directionPin == Unassigned;
+    const bool directionOnExpander = !twoInputBridge && config.directionPin == Unassigned;
     int expanderMotorIndex = config.expanderMotorIndex;
     if (directionOnExpander) {
         if (expanderMotorIndex < 0) expanderMotorIndex = index;
@@ -165,15 +185,14 @@ bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) 
         if (other == index) continue;
         if (!motors[other].ready) continue;
         const MotorState &used = motors[other];
-        if (config.pwmPin == used.config.pwmPin ||
-            (!directionOnExpander && config.directionPin == used.config.directionPin) ||
-            (directionOnExpander && used.directionOnExpander && expanderMotorIndex == used.expanderMotorIndex) ||
-            (config.standbyPin != Unassigned && config.standbyPin == used.config.standbyPin)) {
-            return false;
-        }
-        const int usedEncoderPins[] = {used.config.encoderAPin, used.config.encoderBPin};
-        for (const int pin : usedEncoderPins) {
-            if (pin != Unassigned && (config.encoderAPin == pin || config.encoderBPin == pin)) return false;
+        if (directionOnExpander && used.directionOnExpander && expanderMotorIndex == used.expanderMotorIndex) return false;
+        const int usedPins[] = {used.config.pwmPin, used.config.reversePwmPin, used.config.directionPin,
+                               used.config.standbyPin, used.config.encoderAPin, used.config.encoderBPin};
+        for (const int pin : pins) {
+            if (pin == Unassigned) continue;
+            for (const int usedPin : usedPins) {
+                if (pin == usedPin) return false;
+            }
         }
     }
 
@@ -185,6 +204,14 @@ bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) 
 
     const uint8_t pwmChannel = static_cast<uint8_t>(index);
     if (!attachPwm(pwmChannel, config.pwmPin)) return false;
+    if (twoInputBridge && !attachPwm(pwmChannel + 8, config.reversePwmPin)) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+        ledcDetach(config.pwmPin);
+#else
+        ledcDetachPin(config.pwmPin);
+#endif
+        return false;
+    }
     if (motor.encoderReady) {
         detachInterrupt(motor.config.encoderAPin);
         detachInterrupt(motor.config.encoderBPin);
@@ -193,10 +220,11 @@ bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) 
     motor.config = config;
     motor.pwmChannel = pwmChannel;
     motor.pwmAttached = true;
+    motor.reversePwmAttached = twoInputBridge;
     motor.directionOnExpander = directionOnExpander;
     motor.expanderMotorIndex = expanderMotorIndex;
 
-    if (!directionOnExpander) {
+    if (!directionOnExpander && !twoInputBridge) {
         pinMode(config.directionPin, OUTPUT);
         digitalWrite(config.directionPin, LOW);
     }
@@ -221,8 +249,23 @@ bool windifySrcKitMotorBegin(int index, const WindifySrcKitMotorConfig &config) 
     }
 
     motor.ready = true;
+    writePwm(motor, 0);
+    writeReversePwm(motor, 0);
     setStandby(motor, true);
     return true;
+}
+
+void windifySrcKitMotorSetEncoder(int index, float maxRpm, float pulsesPerRevolution, float gearRatio) {
+    if (!windifySrcKitMotorReady(index)) return;
+    const float countsPerTurn = pulsesPerRevolution * gearRatio;
+    if (!isfinite(maxRpm) || maxRpm <= 0.0f ||
+        pulsesPerRevolution <= 0.0f || gearRatio <= 0.0f ||
+        !isfinite(countsPerTurn) || countsPerTurn <= 0.0f) return;
+
+    auto &config = motors[index].config;
+    config.maxRpm = maxRpm;
+    config.pulsesPerRevolution = pulsesPerRevolution;
+    config.gearRatio = gearRatio;
 }
 
 void windifySrcKitMotorSetSpeed(int index, float percent) {
@@ -230,10 +273,25 @@ void windifySrcKitMotorSetSpeed(int index, float percent) {
     MotorState &motor = motors[index];
     if (!motor.ready) return;
 
+    if (!isfinite(percent)) {
+        windifySrcKitMotorStop(index);
+        return;
+    }
     if (percent > 100.0f) percent = 100.0f;
     if (percent < -100.0f) percent = -100.0f;
 
     const bool forward = percent >= 0.0f;
+    const uint32_t magnitude = static_cast<uint32_t>(fabsf(percent) * PwmMaxDuty / 100.0f);
+    if (motor.reversePwmAttached) {
+        if (forward) {
+            writeReversePwm(motor, 0);
+            writePwm(motor, magnitude);
+        } else {
+            writePwm(motor, 0);
+            writeReversePwm(motor, magnitude);
+        }
+        return;
+    }
     if (motor.directionOnExpander) {
         // A bus failure leaves the last known direction in place, so the
         // motor coasts rather than changing direction halfway.
@@ -242,8 +300,6 @@ void windifySrcKitMotorSetSpeed(int index, float percent) {
         digitalWrite(motor.config.directionPin, forward ? HIGH : LOW);
     }
 
-    const uint32_t magnitude = static_cast<uint32_t>((percent < 0.0f ? -percent : percent) *
-                                                     PwmMaxDuty / 100.0f);
     writePwm(motor, magnitude);
 }
 
@@ -260,12 +316,18 @@ void windifySrcKitMotorStop(int index) {
     MotorState &motor = motors[index];
     if (!motor.ready) return;
     writePwm(motor, 0);
+    writeReversePwm(motor, 0);
 }
 
 void windifySrcKitMotorBrake(int index) {
     if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return;
     MotorState &motor = motors[index];
     if (!motor.ready) return;
+    if (motor.reversePwmAttached) {
+        writePwm(motor, PwmMaxDuty);
+        writeReversePwm(motor, PwmMaxDuty);
+        return;
+    }
     writePwm(motor, 0);
     // Short brake: both direction inputs asserted.
     if (motor.directionOnExpander) {
@@ -279,7 +341,8 @@ void windifySrcKitMotorBrake(int index) {
 long windifySrcKitMotorCount(int index) {
     if (index < 0 || index >= WINDIFY_SRCKIT_MOTOR_COUNT) return 0;
     const MotorState &motor = motors[index];
-    return static_cast<int32_t>(motor.rawCount - motor.countOffset);
+    const uint32_t count = motor.rawCount - motor.countOffset;
+    return static_cast<int32_t>(motor.config.invertEncoder ? 0U - count : count);
 }
 
 float windifySrcKitMotorCountsPerWheelRevolution(int index) {

@@ -4,10 +4,11 @@
 
 // Requires the Windify ESP32 Classic HID SDK (Arduino ESP32 3.1.3).
 // Hold SHARE + PS on the controller to make it discoverable.
+// Waits cooperatively for the first input report. Returns false on init failure.
 bool windifySrcKitDualShock4Begin();
 bool windifySrcKitDualShock4Connected();
 
-// Cooperatively wait for the first input report. Returns false on init failure.
+// Wait for a connection or reconnection using the same startup path.
 bool windifySrcKitDualShock4WaitForConnection();
 
 // Uses the same PS2 button masks as the remote-control blocks.

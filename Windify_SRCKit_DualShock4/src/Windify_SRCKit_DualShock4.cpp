@@ -4,17 +4,17 @@
 #include <Windify_SRCKit_Core.h>
 
 bool windifySrcKitDualShock4Begin() {
-    return windifySrcKitControllerBegin();
+    if (!windifySrcKitControllerBegin()) return false;
+    while (!windifySrcKitDualShock4Connected()) windifySrcKitDelay(1);
+    return true;
 }
 
 bool windifySrcKitDualShock4Connected() {
-    return windifySrcKitControllerState().connected;
+    return windifySrcKitControllerConnected();
 }
 
 bool windifySrcKitDualShock4WaitForConnection() {
-    if (!windifySrcKitDualShock4Begin()) return false;
-    while (!windifySrcKitDualShock4Connected()) windifySrcKitDelay(1);
-    return true;
+    return windifySrcKitDualShock4Begin();
 }
 
 bool windifySrcKitDualShock4Held(uint16_t button) {
