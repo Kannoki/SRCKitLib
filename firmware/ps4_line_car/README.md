@@ -120,14 +120,17 @@ and the ESP32 inputs are not 5 V tolerant.
 
 | Servo | Port | Signal (orange) | Red | Brown |
 |---|---|---|---|---|
-| TD-8120MG gun trigger | S1 | GPIO27 | gun rail 6.0 V | ground |
-| MG90S claw lift | S2 | GPIO26 | MG90S rail 5.5 V | ground |
+| TD-8120MG gun trigger | S2 | GPIO26 | gun rail 6.0 V | ground |
+| MG90S claw lift | S1 | GPIO27 | MG90S rail 5.5 V | ground |
 | MG90S claw | S3 | GPIO14 | MG90S rail 5.5 V | ground |
 | MG90S ball holder (optional, off by default) | S4 | GPIO13 | MG90S rail 5.5 V | ground |
+| Auxiliary positional servo | GPIO | GPIO13 | supply rated for the fitted servo | common ground |
 
-The gun sits on GPIO27 because that pin stays quiet at boot. GPIO14 puts out
-a short pulse train at reset, so the claw may twitch once at power-up. That
-is expected.
+The auxiliary servo uses GPIO13 while `HOLDER_ENABLED` is false. Its 50 Hz
+signal uses LEDC channel 6. Its configured pulse range is 800–1800 us,
+with 800 us at startup and on R3. Calibrate the angle range for the fitted
+servo and linkage. GPIO14 puts out a short pulse train at reset, so the claw
+may twitch once at power-up.
 
 ### 4. Line sensor (5 x TCRT5000, digital outputs, 5 V)
 
@@ -195,16 +198,16 @@ with until it is reset.
 | Left stick | drive: up/down speed, left/right turn |
 | R2 hold | boost (100 %, default 60 %) |
 | L2 hold | precision (30 %) |
-| Right stick up/down | raise / lower the claw |
+| Right stick up/down (hold) | increase / decrease auxiliary servo pulse within 800–1800 us; release to hold |
+| D-pad up / down (hold) | raise / lower the claw lift |
 | D-pad left / right (hold) | close / open the claw gradually |
 | Circle | claw fully open / closed |
 | Triangle | ball holder up (dump), only with `HOLDER_ENABLED` |
 | Cross | ball holder down (load), only with `HOLDER_ENABLED` |
-| **L1 hold + R1** | fire the gun |
+| **L1 hold + R1** | each press switches the gun servo between 500 and 2500 us, holding that endpoint |
 | **L1 hold + Up** | start / cancel the SRC1 autonomous route, with the left stick released |
 | Options | press to start line following from manual with the left stick released, press again to stop |
 | Share | optional ADC calibration (car spins in place) |
-| D-pad up / down | line following speed +5 % / −5 % |
 | Square | emergency stop |
 | L3 | obstacle guard on / off (only with `SONAR_ENABLED`) |
 | R3 | all servos to their start position |
@@ -245,7 +248,7 @@ Square, L1 + Up, a left-stick override or controller loss aborts the route.
 |---|---|
 | `r` | toggle raw line sensor stream |
 | `t` | toggle telemetry (mode, distance, wheel RPM, line position) |
-| `s <n> <us>` | move servo n (0 gun, 1 claw lift, 2 claw, 3 holder, holder only with `HOLDER_ENABLED`) to a pulse |
+| `s <n> <us>` | move servo n (0 gun, 1 claw lift, 2 claw, 3 holder, 4 auxiliary) to a pulse within its configured limits |
 | `p` | print the servo pulses |
 | `?` | help |
 
@@ -275,4 +278,4 @@ Do these with the wheels off the ground. Settings are in `src/config.h`.
    Options again.
 8. **Tune.** With `LINE_KI` and `LINE_KD` at zero, adjust `LINE_KP` until the
    car follows the line. Raise `LINE_KD` to reduce oscillation. Use `LINE_KI`
-   to trim steady drift. Raise the base speed last with D-pad up/down.
+   to trim steady drift. Raise `LINE_BASE_SPEED` in `src/config.h` last.

@@ -148,15 +148,9 @@ void handleButtons(const input::State &in, uint32_t nowMs) {
     if (in.wasPressed(R1)) {
         if (!in.isHeld(L1)) {
             Serial.println("gun: hold L1 to arm");
-        } else if (actuators::fire(nowMs)) {
-            Serial.println("gun: fire");
+        } else if (actuators::fire()) {
+            Serial.println("gun: pulse toggled");
         }
-    }
-
-    if (in.wasPressed(Up) || in.wasPressed(Down)) {
-        line_follow::adjustBaseSpeed(in.wasPressed(Up) ? cfg::LINE_BASE_SPEED_STEP
-                                                       : -cfg::LINE_BASE_SPEED_STEP);
-        Serial.printf("line base speed %.0f%%\n", line_follow::baseSpeed());
     }
 }
 
@@ -173,6 +167,7 @@ void controlStep(uint32_t nowMs, float dt) {
         }
         drive::brake();
         actuators::setClawLiftRate(0.0f);
+        actuators::setAuxiliaryRate(0.0f);
         actuators::nudgeClaw(0.0f);
         wasConnected = false;
         actuators::update(nowMs, dt);
@@ -183,14 +178,16 @@ void controlStep(uint32_t nowMs, float dt) {
 
     handleButtons(in, nowMs);
 
-    // Servos run in every mode. The lift only follows the right stick, never
-    // the D-pad, so it cannot drift to an end stop on its own.
+    // L1 + Up is reserved for the route, so it does not also move the lift.
     if (mode != Mode::Program) {
-        actuators::setClawLiftRate(constrain(in.rightY, -1.0f, 1.0f));
+        const float liftRate = in.isHeld(input::L1) ? 0.0f :
+            (in.isHeld(input::Up) ? 1.0f : 0.0f) - (in.isHeld(input::Down) ? 1.0f : 0.0f);
+        actuators::setClawLiftRate(liftRate);
         const float clawRate = (in.isHeld(input::Right) ? 1.0f : 0.0f) -
                                (in.isHeld(input::Left) ? 1.0f : 0.0f);
         actuators::nudgeClaw(clawRate);
     }
+    actuators::setAuxiliaryRate(-in.rightY);
     actuators::update(nowMs, dt);
 
     if (in.isHeld(input::Square)) return;
@@ -242,7 +239,7 @@ void printHelp() {
         "commands:\n"
         "  r            toggle raw line sensor stream\n"
         "  t            toggle telemetry\n"
-        "  s <n> <us>   servo n (0 gun, 1 claw lift, 2 claw, 3 holder) to pulse us\n"
+        "  s <n> <us>   servo n (0 gun, 1 lift, 2 claw, 3 holder, 4 auxiliary) to pulse us\n"
         "  p            print servo pulses\n"
         "  ?            this help");
 }
@@ -258,7 +255,7 @@ void handleCommand(char *line) {
                 actuators::setPulse(static_cast<actuators::ServoId>(id), us)) {
                 Serial.printf("servo %d -> %.0f us\n", id, us);
             } else {
-                Serial.println("usage: s <0-3> <500-2500>");
+                Serial.println("usage: s <0-4> <500-2500>, limited by servo settings");
             }
             break;
         }

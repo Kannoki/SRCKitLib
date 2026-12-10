@@ -16,7 +16,7 @@ constexpr float WHEEL_DIAMETER_MM = 65.0f;
 // width), used to turn encoder travel into a heading angle. Measure it on
 // the bench: car weight on the wheels, ruler between the centres of the two
 // tyres. The value below is provisional.
-constexpr float TRACK_WIDTH_MM = 180.0f;
+constexpr float TRACK_WIDTH_MM = 200.0f;
 // Scale for the encoder-derived turn angle (1.0 = ideal rolling). >1 turns
 // less than commanded, <1 turns more. Calibrate with a measured 45 deg turn.
 constexpr float TURN_ANGLE_CORRECTION = 1.0f;
@@ -68,11 +68,8 @@ constexpr float STICK_OVERRIDE = 0.3f;
 constexpr bool SWAP_LEFT_X_Y = true;
 constexpr bool INVERT_LEFT_X = false;
 constexpr bool INVERT_LEFT_Y = false;
-// Right stick Y drives the claw lift. Flip when up moves the lift down.
+// Right stick Y drives the auxiliary GPIO servo.
 constexpr bool INVERT_RIGHT_Y = false;
-// The D-pad up/down also nudges the claw lift. Off: the D-pad only changes
-// the line-follow base speed, so it never moves the lift by itself.
-constexpr bool CLAW_LIFT_DPAD = false;
 
 // ---------------------------------------------------------------------------
 // Obstacle guard (HC-SR04)
@@ -96,7 +93,7 @@ constexpr bool LINE_INVERT_LEFT_MOTOR = false;
 constexpr bool LINE_INVERT_RIGHT_MOTOR = true;
 // Keep each line-follow motor command for this long before updating it.
 constexpr uint32_t LINE_MOTOR_HOLD_MS = 80;
-constexpr float LINE_BASE_SPEED = 40.0f;       // Percent, D-pad up/down adjusts.
+constexpr float LINE_BASE_SPEED = 40.0f;       // Percent duty.
 constexpr float LINE_BASE_SPEED_STEP = 5.0f;
 constexpr float LINE_BASE_SPEED_MIN = 15.0f;
 constexpr float LINE_BASE_SPEED_MAX = 90.0f;
@@ -140,7 +137,7 @@ constexpr float CALIBRATION_SPEED = 35.0f;
 constexpr uint32_t CALIBRATION_SWEEP_MS[] = {500, 1000, 500};
 // TCRT5000 height above the floor, 0.2..15 mm. Only seeds the threshold
 // until the first calibration.
-constexpr float LINE_SENSOR_HEIGHT_MM = 3.0f;
+constexpr float LINE_SENSOR_HEIGHT_MM = 5.0f;
 // Read the eye outputs through the ADC. The eye output is compared with the
 // fixed threshold below instead of calibrating first.
 constexpr bool LINE_SENSOR_DIGITAL = false;
@@ -194,8 +191,8 @@ constexpr float PROGRAM_LIFT_DOWN_US = 500.0f;
 // ---------------------------------------------------------------------------
 // Servos (pulse widths in microseconds, 500..2500)
 // ---------------------------------------------------------------------------
-// Ports: S1 GPIO27 gun, S2 GPIO26 claw lift, S3 GPIO14 claw, S4 GPIO13 ball
-// holder. Claw and lift values are placeholders: find the real end stops
+// Ports: S1 GPIO27 claw lift, S2 GPIO26 gun, S3 GPIO14 claw, S4 GPIO13 optional
+// ball holder or auxiliary GPIO servo. Find the real end stops
 // on the bench with the serial command "s <servo> <us>".
 
 struct ServoSettings {
@@ -209,10 +206,8 @@ struct ServoSettings {
 constexpr ServoSettings GUN = {500.0f, 2500.0f, 500.0f, 0.0f};
 constexpr float GUN_REST_US = 500.0f;
 constexpr float GUN_FIRE_US = 2500.0f;
-constexpr uint32_t GUN_FIRE_HOLD_MS = 500;  // Full 180 deg sweep takes ~0.5 s.
-constexpr uint32_t GUN_COOLDOWN_MS = 1200;  // From the trigger pull to the next shot.
 
-// MG90S claw lift. Right stick Y drives it at up to the rate below.
+// MG90S claw lift. D-pad up/down drives it at the rate below.
 // End stops widened to the servo's full 0-180 sweep (500..2500 us): with
 // 800..2200 it only travelled 90-180 degrees.
 constexpr ServoSettings CLAW_LIFT = {500.0f, 2500.0f, 1000.0f, 1000.0f};
@@ -229,6 +224,13 @@ constexpr float CLAW_NUDGE_US_PER_S = 1000.0f;  // D-pad left/right held.
 constexpr ServoSettings HOLDER = {500.0f, 2200.0f, 1000.0f, 1200.0f};
 constexpr float HOLDER_LOAD_US = 1000.0f;
 constexpr float HOLDER_DUMP_US = 2000.0f;
+
+// Auxiliary positional servo, calibrated 800..1800 us, right stick up/down.
+// GPIO13 is available while the optional ball holder is disabled.
+constexpr int AUX_SERVO_PIN = 13;
+constexpr ServoSettings AUX_SERVO = {500.0f, 1500.0f, 800.0f, 1000.0f};
+static_assert(!HOLDER_ENABLED || AUX_SERVO_PIN != 13,
+              "Auxiliary servo and ball holder need different GPIO pins");
 
 // ---------------------------------------------------------------------------
 // Status LED (GPIO2, blue LED of the DevKit)

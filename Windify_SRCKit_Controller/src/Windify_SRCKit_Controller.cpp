@@ -4,6 +4,7 @@
 #include <esp_bt_main.h>
 #include <esp_gap_bt_api.h>
 #include <esp_hidh_api.h>
+#include <Preferences.h>
 #include <string.h>
 #include <Windify_SRCKit_Core.h>
 #include <Windify_SRCKit_DS4.h>
@@ -47,6 +48,9 @@ bool controllerFound = false;
 bool controllerConnecting = false;
 bool controllerConnected = false;
 uint8_t controllerHandle = 0;
+bool inquiryActive = false;
+uint32_t connectStartedMs = 0;
+constexpr uint32_t CONNECT_TIMEOUT_MS = 8000;
 
 /**
  * Smooth the sticks towards the values of the last report.
@@ -102,11 +106,41 @@ void resetController() {
 }
 
 /**
- * Start the inquiry for the controller.
+ * Persist the paired controller address so a reboot reconnects instantly,
+ * without a new discovery.
+ */
+void saveControllerAddress() {
+    Preferences prefs;
+    if (!prefs.begin("ds4", false)) return;
+    prefs.putBytes("addr", controllerAddress, ESP_BD_ADDR_LEN);
+    prefs.end();
+    Serial.printf("Controller: saved address %02x:%02x:%02x:%02x:%02x:%02x\n",
+                  controllerAddress[0], controllerAddress[1], controllerAddress[2],
+                  controllerAddress[3], controllerAddress[4], controllerAddress[5]);
+}
+
+bool loadControllerAddress() {
+    Preferences prefs;
+    if (!prefs.begin("ds4", true)) return false;
+    const size_t read = prefs.getBytes("addr", controllerAddress, ESP_BD_ADDR_LEN);
+    prefs.end();
+    if (read != ESP_BD_ADDR_LEN) return false;
+    controllerKnown = true;
+    Serial.printf("Controller: remembered address %02x:%02x:%02x:%02x:%02x:%02x\n",
+                  controllerAddress[0], controllerAddress[1], controllerAddress[2],
+                  controllerAddress[3], controllerAddress[4], controllerAddress[5]);
+    return true;
+}
+
+/**
+ * Start (or restart) the inquiry for the controller.
  */
 void scanForController() {
+    if (inquiryActive || controllerConnecting || controllerConnected) return;
     controllerFound = false;
+    inquiryActive = true;
     if (esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 8, 0) != ESP_OK) {
+        inquiryActive = false;
         Serial.println("Controller: Bluetooth inquiry could not start");
     }
 }
@@ -166,6 +200,15 @@ void dispatchPendingButtons() {
  * only dispatches the button events to the handler of the sketch.
  */
 void pollController() {
+    // esp_bt_hid_host_connect() can return ESP_OK and then never emit an OPEN
+    // event (controller out of range, half-paired). Without a timeout the
+    // state machine wedges in "connecting" forever and pairing looks dead.
+    if (controllerConnecting &&
+        static_cast<uint32_t>(millis() - connectStartedMs) > CONNECT_TIMEOUT_MS) {
+        controllerConnecting = false;
+        Serial.println("Controller: connect timed out, rescanning");
+        scanForController();
+    }
     dispatchPendingButtons();
 }
 
@@ -177,21 +220,39 @@ void pollController() {
 void handleHidEvent(esp_hidh_cb_event_t event, esp_hidh_cb_param_t *param) {
     switch (event) {
         case ESP_HIDH_INIT_EVT:
+            Serial.printf("Controller: HID host init status=%d\n", (int)param->init.status);
             if (param->init.status == ESP_HIDH_OK) {
-                Serial.println("Controller: hold SHARE and PS to pair a DualShock 4");
-                scanForController();
+                if (controllerKnown) {
+                    // Reconnect the remembered controller directly.
+                    Serial.println("Controller: reconnecting remembered controller");
+                    controllerConnecting = true;
+                    connectStartedMs = millis();
+                    if (esp_bt_hid_host_connect(controllerAddress) != ESP_OK) {
+                        controllerConnecting = false;
+                        scanForController();
+                    }
+                } else {
+                    Serial.println("Controller: hold SHARE and PS to pair a DualShock 4");
+                    scanForController();
+                }
             } else {
                 Serial.println("Controller: Bluetooth HID host initialization failed");
             }
             break;
         case ESP_HIDH_OPEN_EVT:
             controllerConnecting = false;
+            Serial.printf("Controller: HID open status=%d handle=%d\n", (int)param->open.status,
+                          param->open.handle);
             if (param->open.status != ESP_HIDH_OK) {
                 if (!controllerConnected) scanForController();
                 break;
             }
-            if (!controllerKnown ||
-                memcmp(param->open.bd_addr, controllerAddress, ESP_BD_ADDR_LEN) != 0) {
+            if (!controllerKnown) {
+                // First pairing: adopt whoever opened successfully.
+                memcpy(controllerAddress, param->open.bd_addr, ESP_BD_ADDR_LEN);
+                controllerKnown = true;
+                saveControllerAddress();
+            } else if (memcmp(param->open.bd_addr, controllerAddress, ESP_BD_ADDR_LEN) != 0) {
                 // A different controller is trying to connect, so it is
                 // refused. The board only talks to the one it paired with.
                 esp_bt_hid_host_disconnect(param->open.bd_addr);
@@ -199,10 +260,14 @@ void handleHidEvent(esp_hidh_cb_event_t event, esp_hidh_cb_param_t *param) {
             }
             controllerHandle = param->open.handle;
             controllerConnected = true;
+            inquiryActive = false;
             esp_bt_gap_cancel_discovery();
             resetController();
+            Serial.println("Controller: connected");
             break;
         case ESP_HIDH_CLOSE_EVT:
+            Serial.printf("Controller: HID close status=%d handle=%d\n", (int)param->close.status,
+                          param->close.handle);
             if (controllerConnected && param->close.handle == controllerHandle) {
                 controllerConnected = false;
                 resetController();
@@ -228,14 +293,15 @@ void handleHidEvent(esp_hidh_cb_event_t event, esp_hidh_cb_param_t *param) {
  */
 void handleGapEvent(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
     if (event == ESP_BT_GAP_CFM_REQ_EVT) {
-        // The board has no keyboard, so the confirmation of the pairing is
-        // answered with the "no input" capability.
-        esp_bt_io_cap_t io = ESP_BT_IO_CAP_NONE;
-        esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &io, sizeof(io));
-        esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda,
-                                     controllerKnown &&
-                                         memcmp(param->cfm_req.bda, controllerAddress,
-                                                ESP_BD_ADDR_LEN) == 0);
+        Serial.println("Controller: SSP confirm request");
+        // Accept a first pairing, and a reconnect of the remembered one. The
+        // old code also re-set the IO capability here, mid-pairing, which
+        // derails the SSP negotiation and makes pairing look dead.
+        esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
+    } else if (event == ESP_BT_GAP_PIN_REQ_EVT) {
+        Serial.println("Controller: PIN request");
+        esp_bt_pin_code_t pin = {'0', '0', '0', '0'};
+        esp_bt_gap_set_pin(ESP_BT_PIN_TYPE_VARIABLE, 4, pin);
     } else if (event == ESP_BT_GAP_DISC_RES_EVT && !controllerFound && !controllerConnecting &&
                !controllerConnected) {
         for (int index = 0; index < param->disc_res.num_prop; ++index) {
@@ -254,16 +320,26 @@ void handleGapEvent(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
             memcpy(controllerAddress, param->disc_res.bda, ESP_BD_ADDR_LEN);
             controllerKnown = true;
             controllerFound = true;
+            saveControllerAddress();
+            inquiryActive = false;
             esp_bt_gap_cancel_discovery();
             break;
         }
-    } else if (event == ESP_BT_GAP_DISC_STATE_CHANGED_EVT &&
-               param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED && !controllerConnected &&
-               !controllerConnecting) {
-        if (controllerFound && esp_bt_hid_host_connect(controllerAddress) == ESP_OK) {
-            controllerConnecting = true;
-        } else {
-            scanForController();
+    } else if (event == ESP_BT_GAP_DISC_STATE_CHANGED_EVT) {
+        inquiryActive = param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED;
+        if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED && !controllerConnected &&
+            !controllerConnecting) {
+            if (controllerFound) {
+                Serial.println("Controller: connecting to found controller");
+                controllerConnecting = true;
+                connectStartedMs = millis();
+                if (esp_bt_hid_host_connect(controllerAddress) != ESP_OK) {
+                    controllerConnecting = false;
+                    scanForController();
+                }
+            } else {
+                scanForController();
+            }
         }
     }
 }
@@ -289,6 +365,8 @@ bool windifySrcKitControllerBegin() {
         return false;
     }
 
+    // Remembered before init so INIT_EVT can reconnect without discovery.
+    loadControllerAddress();
     started = true;
     // The button events are dispatched from the poll of the board, so the
     // handler of the sketch runs on the main loop and not on the Bluetooth

@@ -23,11 +23,16 @@ struct Servo {
 };
 
 Servo servos[Count];
+// Channel 6 uses a separate LEDC timer from the four drive motor channels.
+constexpr uint8_t AUX_PWM_CHANNEL = 6;
+constexpr uint8_t AUX_PWM_BITS = 16;
+constexpr uint32_t SERVO_PERIOD_US = 20000;
 
-enum class GunPhase : uint8_t { Rest, Firing };
-GunPhase gunPhase = GunPhase::Rest;
-uint32_t gunFiredMs = 0;
-bool gunEverFired = false;
+bool writePulse(ServoId id, float pulseUs) {
+    if (id != Auxiliary) return servos[id].pwm.writeMicroseconds(pulseUs);
+    const uint32_t duty = lroundf(pulseUs * (1UL << AUX_PWM_BITS) / SERVO_PERIOD_US);
+    return ledcWrite(cfg::AUX_SERVO_PIN, duty);
+}
 
 float clampTo(const cfg::ServoSettings &s, float us) {
     if (us < s.minUs) return s.minUs;
@@ -58,24 +63,26 @@ bool begin() {
     configure(ClawLift, WindifySrcKitServoPort::S1, cfg::CLAW_LIFT);
     configure(Claw, WindifySrcKitServoPort::S3, cfg::CLAW);
     configure(Holder, WindifySrcKitServoPort::S4, cfg::HOLDER);
+    configure(Auxiliary, WindifySrcKitServoPort::S4, cfg::AUX_SERVO);
 
     bool ok = true;
     for (int id = 0; id < Count; ++id) {
         Servo &servo = servos[id];
         if (id == Holder && !cfg::HOLDER_ENABLED) continue;  // Pin stays untouched.
-        servo.ready = servo.pwm.begin(servo.port, servo.currentUs);
+        if (id == Auxiliary) {
+            servo.ready = ledcAttachChannel(cfg::AUX_SERVO_PIN, 50, AUX_PWM_BITS, AUX_PWM_CHANNEL) &&
+                          writePulse(Auxiliary, servo.currentUs);
+        } else {
+            servo.ready = servo.pwm.begin(servo.port, servo.currentUs);
+        }
         ok = ok && servo.ready;
     }
     return ok;
 }
 
-void update(uint32_t nowMs, float dtSeconds) {
-    if (gunPhase == GunPhase::Firing && nowMs - gunFiredMs >= cfg::GUN_FIRE_HOLD_MS) {
-        gunPhase = GunPhase::Rest;
-        setTarget(Gun, cfg::GUN_REST_US);
-    }
-
-    for (Servo &servo : servos) {
+void update(uint32_t, float dtSeconds) {
+    for (int id = 0; id < Count; ++id) {
+        Servo &servo = servos[id];
         if (!servo.ready) continue;
         const cfg::ServoSettings &s = *servo.settings;
         if (servo.rateUsPerS != 0.0f) {
@@ -90,26 +97,20 @@ void update(uint32_t nowMs, float dtSeconds) {
         }
         if (next != servo.currentUs) {
             servo.currentUs = next;
-            servo.pwm.writeMicroseconds(next);
+            writePulse(static_cast<ServoId>(id), next);
         }
     }
 }
 
-bool gunBusy(uint32_t nowMs) {
-    return gunEverFired && nowMs - gunFiredMs < cfg::GUN_COOLDOWN_MS;
-}
-
-bool fire(uint32_t nowMs) {
-    if (!servos[Gun].ready || gunBusy(nowMs)) return false;
-    gunPhase = GunPhase::Firing;
-    gunFiredMs = nowMs;
-    gunEverFired = true;
-    setTarget(Gun, cfg::GUN_FIRE_US);
+bool fire() {
+    if (!servos[Gun].ready) return false;
+    const float next = servos[Gun].targetUs == cfg::GUN_FIRE_US ? cfg::GUN_REST_US
+                                                             : cfg::GUN_FIRE_US;
+    setTarget(Gun, next);
     return true;
 }
 
 void safeGun() {
-    gunPhase = GunPhase::Rest;
     setTarget(Gun, cfg::GUN_REST_US);
 }
 
@@ -125,6 +126,12 @@ void setClawLiftRate(float rate) {
         return;
     }
     servo.rateUsPerS = rate * cfg::CLAW_LIFT.rateUsPerS;
+}
+
+void setAuxiliaryRate(float rate) {
+    Servo &servo = servos[Auxiliary];
+    if (rate == 0.0f && servo.rateUsPerS != 0.0f) servo.targetUs = servo.currentUs;
+    servo.rateUsPerS = constrain(rate, -1.0f, 1.0f) * cfg::AUX_SERVO.rateUsPerS;
 }
 
 void nudgeClaw(float rate) {
@@ -157,11 +164,11 @@ void home() {
     setTarget(ClawLift, cfg::CLAW_LIFT.homeUs);
     setTarget(Claw, cfg::CLAW.homeUs);
     setTarget(Holder, cfg::HOLDER.homeUs);
+    setTarget(Auxiliary, cfg::AUX_SERVO.homeUs);
 }
 
 bool setPulse(ServoId id, float pulseUs) {
     if (id >= Count || !servos[id].ready) return false;
-    if (id == Gun) gunPhase = GunPhase::Rest;
     setTarget(id, pulseUs);
     return true;
 }
