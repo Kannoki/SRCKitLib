@@ -19,10 +19,11 @@
 #include "drive.h"
 #include "input.h"
 #include "line_follow.h"
+#include "program.h"
 
 namespace {
 
-enum class Mode : uint8_t { Manual, LineFollow, Calibrate };
+enum class Mode : uint8_t { Manual, LineFollow, Calibrate, Program };
 
 Mode mode = Mode::Manual;
 bool wasConnected = false;
@@ -30,18 +31,22 @@ uint32_t lastControlMs = 0;
 uint32_t lastTelemetryMs = 0;
 bool streamRaw = false;
 bool streamTelemetry = false;
+uint32_t lastEyeLogMs = 0;
 
 const char *modeName(Mode m) {
     switch (m) {
         case Mode::Manual: return "manual";
         case Mode::LineFollow: return "line";
         case Mode::Calibrate: return "calibrate";
+        case Mode::Program: return "program";
     }
     return "?";
 }
 
 void enterMode(Mode next, const char *why) {
     if (mode == next) return;
+    if (mode == Mode::Calibrate) line_follow::cancelCalibration();
+    if (mode == Mode::Program) program::stop();
     if (next == Mode::Manual) drive::brake();
     Serial.printf("mode %s -> %s (%s)\n", modeName(mode), modeName(next), why);
     mode = next;
@@ -87,30 +92,45 @@ bool sticksIdle(const input::State &in) {
 void handleButtons(const input::State &in, uint32_t nowMs) {
     using namespace input;
 
-    if (in.wasPressed(Square)) {
-        drive::brake();
-        enterMode(Mode::Manual, "emergency stop");
+    if (in.isHeld(Square)) {
+        if (mode != Mode::Manual) enterMode(Mode::Manual, "emergency stop");
+        else if (in.wasPressed(Square)) drive::brake();
+        return;
     }
+
+    if (in.wasPressed(Up) && in.isHeld(L1)) {
+        if (mode == Mode::Program) {
+            enterMode(Mode::Manual, "program stopped");
+        } else if (mode == Mode::Manual && sticksIdle(in)) {
+            if (program::start(nowMs)) enterMode(Mode::Program, "L1+Up");
+            else Serial.println(program::stopReason());
+        }
+        return;
+    }
+
+    // The programmed sequence owns the claw and lift until it stops.
+    if (mode == Mode::Program) return;
 
     if (in.wasPressed(Options)) {
         if (mode == Mode::LineFollow) {
             enterMode(Mode::Manual, "Options");
-        } else if (mode == Mode::Manual) {
+        } else if (mode == Mode::Manual && sticksIdle(in)) {
             if (line_follow::start(nowMs)) {
                 enterMode(Mode::LineFollow, "Options");
             } else {
-                Serial.println("line: calibrate first (Share)");
+                Serial.println("line: sensor not ready");
             }
         }
     }
 
     if (in.wasPressed(Share)) {
-        if (mode == Mode::Manual && sticksIdle(in)) {
+        if (mode != Mode::Manual || !sticksIdle(in)) {
+            Serial.println("calibrate: only from manual with the sticks released");
+        } else if (line_follow::startCalibration(nowMs)) {
             Serial.println("calibrate: centre eye on the line, car spins in place");
-            line_follow::startCalibration(nowMs);
             enterMode(Mode::Calibrate, "Share");
         } else {
-            Serial.println("calibrate: only from manual with the sticks released");
+            Serial.println("calibrate: requires an initialized ADC line sensor");
         }
     }
 
@@ -163,12 +183,17 @@ void controlStep(uint32_t nowMs, float dt) {
 
     handleButtons(in, nowMs);
 
-    // Servos run in every mode.
-    actuators::setClawLiftRate(in.rightY);
-    const float clawRate = (in.isHeld(input::Right) ? 1.0f : 0.0f) -
-                           (in.isHeld(input::Left) ? 1.0f : 0.0f);
-    actuators::nudgeClaw(clawRate);
+    // Servos run in every mode. The lift only follows the right stick, never
+    // the D-pad, so it cannot drift to an end stop on its own.
+    if (mode != Mode::Program) {
+        actuators::setClawLiftRate(constrain(in.rightY, -1.0f, 1.0f));
+        const float clawRate = (in.isHeld(input::Right) ? 1.0f : 0.0f) -
+                               (in.isHeld(input::Left) ? 1.0f : 0.0f);
+        actuators::nudgeClaw(clawRate);
+    }
     actuators::update(nowMs, dt);
+
+    if (in.isHeld(input::Square)) return;
 
     // Any automatic mode gives way to the left stick.
     if (mode != Mode::Manual && !sticksIdle(in)) enterMode(Mode::Manual, "stick override");
@@ -195,6 +220,13 @@ void controlStep(uint32_t nowMs, float dt) {
                 enterMode(Mode::Manual, "calibrated, Options to start");
             } else if (result == line_follow::Result::Failed) {
                 enterMode(Mode::Manual, "calibration failed: low contrast, check height and dividers");
+            }
+            break;
+        }
+        case Mode::Program: {
+            const program::Result result = program::step(nowMs, dt);
+            if (result != program::Result::Running) {
+                enterMode(Mode::Manual, program::stopReason());
             }
             break;
         }
@@ -259,10 +291,14 @@ void pollSerial() {
 }
 
 void printTelemetry() {
+    const float travelled = mode == Mode::Program
+        ? (drive::autonomousTravelledCm(drive::LEFT) +
+           drive::autonomousTravelledCm(drive::RIGHT)) * 0.5f
+        : drive::travelledCm();
     Serial.printf("%s dist %4d mm guard %d rpm %+6.1f %+6.1f pos %+.2f base %.0f %.1f cm\n",
                   modeName(mode), drive::distanceMm(), drive::guardOn(), drive::rpm(drive::LEFT),
                   drive::rpm(drive::RIGHT), line_follow::position(), line_follow::baseSpeed(),
-                  drive::travelledCm());
+                  travelled);
 }
 
 }  // namespace
@@ -293,6 +329,11 @@ void loop() {
         lastControlMs = now;
         controlStep(now, dt);
         updateLed(now, wasConnected);
+    }
+
+    if (cfg::LINE_RAW_LOG && now - lastEyeLogMs >= cfg::LINE_RAW_LOG_MS) {
+        lastEyeLogMs = now;
+        line_follow::printRaw();
     }
 
     if ((streamRaw || streamTelemetry) && now - lastTelemetryMs >= cfg::TELEMETRY_PERIOD_MS) {

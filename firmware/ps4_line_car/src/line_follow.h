@@ -16,20 +16,21 @@ enum class Result : uint8_t {
 bool begin();
 
 // Calibration: spin in place right, left, right while the sensor records
-// the darkest and brightest reading of every eye.
-void startCalibration(uint32_t nowMs);
+// the darkest and brightest reading of every ADC eye.
+bool startCalibration(uint32_t nowMs);
+void cancelCalibration();
 Result stepCalibration(uint32_t nowMs, float dtSeconds);
-bool calibrated();
 
-// Follower. start() returns false when the sensor is not calibrated.
-bool start(uint32_t nowMs);
-Result step(uint32_t nowMs, float dtSeconds);
+// Follower. start() returns false when the sensor could not be initialized.
+bool start(uint32_t nowMs, bool resetOdometry = true);
+Result step(uint32_t nowMs, float dtSeconds, bool stopAtFinish = true, bool reverse = false);
 const char *stopReason();
 
 float baseSpeed();
 void adjustBaseSpeed(float delta);
 
 float position();
+uint32_t mask();
 void printRaw();
 
 }  // namespace line_follow

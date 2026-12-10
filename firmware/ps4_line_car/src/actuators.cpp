@@ -51,8 +51,11 @@ void configure(ServoId id, WindifySrcKitServoPort port, const cfg::ServoSettings
 }  // namespace
 
 bool begin() {
-    configure(Gun, WindifySrcKitServoPort::S1, cfg::GUN);
-    configure(ClawLift, WindifySrcKitServoPort::S2, cfg::CLAW_LIFT);
+    // Gun and claw lift are on swapped ports: firing the gun moved the claw
+    // lift servo, so the gun pulse goes to S2 (GPIO26) and the lift to S1
+    // (GPIO27). S1 stays the quiet-at-boot pin either way.
+    configure(Gun, WindifySrcKitServoPort::S2, cfg::GUN);
+    configure(ClawLift, WindifySrcKitServoPort::S1, cfg::CLAW_LIFT);
     configure(Claw, WindifySrcKitServoPort::S3, cfg::CLAW);
     configure(Holder, WindifySrcKitServoPort::S4, cfg::HOLDER);
 

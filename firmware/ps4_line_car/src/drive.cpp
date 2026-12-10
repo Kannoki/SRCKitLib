@@ -82,6 +82,11 @@ void arcade(float throttle, float turn, float capPercent, float dtSeconds) {
     tank(left * capPercent, right * capPercent, dtSeconds);
 }
 
+void autonomousTank(float leftPercent, float rightPercent, float dtSeconds) {
+    tank(cfg::LINE_INVERT_LEFT_MOTOR ? -leftPercent : leftPercent,
+         cfg::LINE_INVERT_RIGHT_MOTOR ? -rightPercent : rightPercent, dtSeconds);
+}
+
 void brake() {
     output[LEFT] = output[RIGHT] = 0.0f;
     windifySrcKitMotorBrake(LEFT);
@@ -110,11 +115,21 @@ float rpm(int side) {
     return windifySrcKitMotorRpm(side);
 }
 
-float travelledCm() {
-    const float counts = (windifySrcKitMotorCount(LEFT) + windifySrcKitMotorCount(RIGHT)) * 0.5f;
-    const float countsPerTurn = windifySrcKitMotorCountsPerWheelRevolution(LEFT);
+float travelledCm(int side) {
+    const float counts = static_cast<float>(windifySrcKitMotorCount(side));
+    const float countsPerTurn = windifySrcKitMotorCountsPerWheelRevolution(side);
     if (countsPerTurn <= 0.0f) return 0.0f;
     return counts / countsPerTurn * PI * cfg::WHEEL_DIAMETER_MM / 10.0f;
+}
+
+float travelledCm() {
+    return (travelledCm(LEFT) + travelledCm(RIGHT)) * 0.5f;
+}
+
+float autonomousTravelledCm(int side) {
+    const bool inverted = side == LEFT ? cfg::LINE_INVERT_LEFT_MOTOR
+                                       : cfg::LINE_INVERT_RIGHT_MOTOR;
+    return inverted ? -travelledCm(side) : travelledCm(side);
 }
 
 void resetOdometry() {

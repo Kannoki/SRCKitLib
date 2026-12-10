@@ -2,6 +2,8 @@
 
 #include <Windify_SRCKit_Controller.h>
 
+#include "config.h"
+
 namespace input {
 namespace {
 
@@ -39,10 +41,19 @@ const State &update() {
     state.pressed = state.connected ? static_cast<uint16_t>(held & ~state.held) : 0;
     state.held = held;
     state.connected = true;
-    state.leftX = stick(false, false);
-    state.leftY = stick(false, true);
+    float rawLeftX = stick(false, false);
+    float rawLeftY = stick(false, true);
+    if (cfg::SWAP_LEFT_X_Y) {
+        // The stick reads rotated on this controller: X holds throttle.
+        const float x = rawLeftX;
+        rawLeftX = rawLeftY;
+        rawLeftY = x;
+    }
+    state.leftX = cfg::INVERT_LEFT_X ? -rawLeftX : rawLeftX;
+    state.leftY = cfg::INVERT_LEFT_Y ? -rawLeftY : rawLeftY;
     state.rightX = stick(true, false);
-    state.rightY = stick(true, true);
+    const float rawRightY = stick(true, true);
+    state.rightY = cfg::INVERT_RIGHT_Y ? -rawRightY : rawRightY;
     return state;
 }
 

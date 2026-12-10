@@ -152,9 +152,9 @@ module Dn ── 10 kΩ ──┬── GPIO
 - Turn each channel's potentiometer until its LED switches cleanly between
   the line and the floor.
 - With a meter, a high output must read between 1.5 V and 3.3 V at the GPIO.
-  The firmware reads the eyes with the ADC and calibrates a threshold per eye,
-  so the exact level does not matter as long as low and high are clearly
-  apart.
+  In ADC mode the firmware starts with `LINE_ADC_THRESHOLD` and
+  `LINE_ADC_INVERTED` from `src/config.h`. Use `Share` to calibrate each eye
+  on the track when those settings need adjustment.
 
 ### 5. HC-SR04 (optional, not fitted in this build)
 
@@ -201,8 +201,9 @@ with until it is reset.
 | Triangle | ball holder up (dump), only with `HOLDER_ENABLED` |
 | Cross | ball holder down (load), only with `HOLDER_ENABLED` |
 | **L1 hold + R1** | fire the gun |
-| Options | start / stop line following |
-| Share | calibrate the line sensor (car spins in place) |
+| **L1 hold + Up** | start / cancel the SRC1 autonomous route, with the left stick released |
+| Options | press to start line following from manual with the left stick released, press again to stop |
+| Share | optional ADC calibration (car spins in place) |
 | D-pad up / down | line following speed +5 % / −5 % |
 | Square | emergency stop |
 | L3 | obstacle guard on / off (only with `SONAR_ENABLED`) |
@@ -215,6 +216,26 @@ with until it is reset.
   the car waits for the obstacle to clear (16 cm), then carries on.
 - **Line following** stops by itself on a full-width black bar (finish),
   when the line stays lost for 1.5 s, or as soon as you move the left stick.
+
+The L1 + Up route waits for all five eyes or exactly one eye on black. It follows
+the main line to the three-left-eye junction, turns left into the barrier branch,
+advances the axle to the line end and continues another 500 ms, then reverses the measured encoder
+distance and restores its main-line heading. At each of three four-left-eye
+junctions it turns left, follows the branch to its end, closes the claw to 500 us,
+raises the lift to 1500 us, turns right 70 degrees, lowers the lift to 500 us and
+opens the claw to 1500 us. It restores the branch heading, follows the line in
+reverse to the junction, restores the main heading and proceeds to the next
+branch. After three deliveries it follows the line to the finish bar or line end
+and advances the axle to that point before stopping.
+Junctions and line ends are referenced to the first sensor detection, including
+travel during sensor confirmation. The sensor row is 205 mm ahead of the axle.
+The claw tip is 250 mm ahead of the axle, so the pickup alignment backs the axle
+to 45 mm behind its position at end-of-line detection, assuming the object is
+at the line end. Encoder distance determines these moves at the current speed.
+Square, L1 + Up, a left-stick override or controller loss aborts the route.
+`PROGRAM_*`, `TRACK_WIDTH_MM`, `TURN_ANGLE_CORRECTION` and
+`LINE_SENSOR_TO_AXLE_MM` in `src/config.h` set the route geometry and timing.
+
 - **Status LED (GPIO2):** fast blink = no controller, steady = manual,
   slow blink = line following, flicker = calibrating.
 
@@ -248,8 +269,10 @@ Do these with the wheels off the ground. Settings are in `src/config.h`.
    distance against a ruler. Skip this step in the current build.
 6. **Line sensor.** Send `r` and pass a black line under each eye. Readings
    must change in order, eye 1 to eye 5.
-7. **Calibrate and run.** On the track, put the centre eye on the line and
-   press Share. Then put the car back on the line and press Options.
-8. **Tune** (`LINE_*` in `config.h`): start with `LINE_KD = 0`, raise
-   `LINE_KP` until the car follows with a slight wobble, raise `LINE_KD` to
-   damp it, raise the base speed last (D-pad up/down works live).
+7. **Run.** Put the centre eye on the line, release the left stick and press
+   Options. If the eyes miss the line, use Share from manual mode with the
+   centre eye on the line to calibrate, then reposition the car and press
+   Options again.
+8. **Tune.** With `LINE_KI` and `LINE_KD` at zero, adjust `LINE_KP` until the
+   car follows the line. Raise `LINE_KD` to reduce oscillation. Use `LINE_KI`
+   to trim steady drift. Raise the base speed last with D-pad up/down.

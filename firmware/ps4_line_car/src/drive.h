@@ -19,6 +19,8 @@ void arcade(float throttle, float turn, float capPercent, float dtSeconds);
 
 // Direct wheel duty, -100..100 percent, slew limited. Used by line following.
 void tank(float leftPercent, float rightPercent, float dtSeconds);
+// Wheel directions used by the autonomous line route.
+void autonomousTank(float leftPercent, float rightPercent, float dtSeconds);
 
 // Short brake both wheels immediately (no slew).
 void brake();
@@ -32,6 +34,10 @@ bool guardOn();
 
 float rpm(int side);
 float travelledCm();
+// Distance one wheel has rolled since the last odometry reset, in cm.
+float travelledCm(int side);
+// Encoder distance with the autonomous motor direction normalized to forward.
+float autonomousTravelledCm(int side);
 void resetOdometry();
 
 }  // namespace drive
